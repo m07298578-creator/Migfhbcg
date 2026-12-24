@@ -8,14 +8,15 @@ import os
 import re
 import time
 from collections import defaultdict
-from decimal import ROUND_DOWN, Decimal
+from decimal import ROUND_DOWN, Decimal, InvalidOperation
+from types import SimpleNamespace
 
 import aiohttp
 import asyncpg
 from aiohttp import web
 from aiogram import BaseMiddleware, Bot, Dispatcher, F
 from aiogram.client.default import DefaultBotProperties
-from aiogram.exceptions import TelegramBadRequest
+from aiogram.exceptions import TelegramBadRequest, TelegramRetryAfter
 from aiogram.filters import CommandStart
 from aiogram.types import CallbackQuery, ChatMemberUpdated, ForceReply, InlineKeyboardButton, InlineKeyboardMarkup, Message
 
@@ -37,6 +38,10 @@ HOLD_DAYS = 2                             # отписался раньше - с
 MIN_WITHDRAW = Decimal("0.05")            # USDT минимальный вывод
 BOT_NAME = "Velrum"
 PAGE_SIZE = 5                             # заданий на странице
+BOT_USERNAME = "@velrum_bot"              # пишется в сообщении о выплате
+PAYOUT_CHANNEL = "@velrum_payments"      # канал выплат (бот должен быть админом)
+PAYOUT_URL = "https://t.me/velrum_payments"
+NOTIFY_MINUTES = 30                       # как часто искать новые задания
 # свои каналы в заданиях (бот должен быть в них админом), пример:
 # OWN_CHANNELS = [("@my_channel", "https://t.me/my_channel")]
 OWN_CHANNELS = []
@@ -128,6 +133,10 @@ async def init_db():
     ALTER TABLE users ADD COLUMN IF NOT EXISTS last_seen TIMESTAMPTZ DEFAULT now();
     INSERT INTO settings SELECT 'started', COALESCE(min(created), now())::text FROM done
         ON CONFLICT DO NOTHING;
+    ALTER TABLE users ADD COLUMN IF NOT EXISTS banned BOOLEAN NOT NULL DEFAULT false;
+    CREATE TABLE IF NOT EXISTS own_channels(chat TEXT PRIMARY KEY, url TEXT NOT NULL);
+    CREATE TABLE IF NOT EXISTS waiting(
+        user_id BIGINT PRIMARY KEY, data TEXT NOT NULL, since TIMESTAMPTZ DEFAULT now());
     """)
 
 
@@ -279,7 +288,14 @@ async def get_own(user, done):
     return tasks
 
 
+async def load_channels():
+    for r in await db.fetch("SELECT chat, url FROM own_channels"):
+        OWN_CHANNELS.append((r["chat"], r["url"]))
+
+
 async def check_own(uid, task):
+    if task["chat"] not in [chat for chat, _ in OWN_CHANNELS]:
+        return "closed"                   # канал уже убрали из заданий
     return "paid" if await in_chat(task["chat"], uid) else "wait"
 
 
@@ -329,7 +345,13 @@ async def show_tasks(message: Message, user, page=None, note=""):
         page = await load_tasks(user)
     await save_page(user.id, page)
     items = page["items"]
-    if not items:
+    if items:
+        await db.execute("DELETE FROM waiting WHERE user_id=$1", user.id)
+    else:
+        data = {k: getattr(user, k, None)
+                for k in ("id", "first_name", "username", "language_code", "is_premium")}
+        await db.execute("INSERT INTO waiting(user_id,data) VALUES($1,$2) "
+                         "ON CONFLICT(user_id) DO UPDATE SET data=$2, since=now()", user.id, json.dumps(data))
         await edit(message, note + NO_TASKS,
                    kb([("↻ Обновить задания", "earn")], [("⬅️ Меню", "menu")]))
         return
@@ -344,6 +366,39 @@ async def show_tasks(message: Message, user, page=None, note=""):
     rows += [[("✅ Проверить все на странице", "chkall")],
              [("↻ Обновить задания", "earn")], [("⬅️ Меню", "menu")]]
     await edit(message, text, kb(*rows))
+
+
+# ===================== ХОЛД =====================
+async def on_hold(con, uid):
+    """Начисления моложе HOLD_DAYS (свои и реферальные) пока нельзя вывести."""
+    return await con.fetchval(
+        "SELECT COALESCE((SELECT sum(reward) FROM done WHERE user_id=$1 AND paid AND NOT refunded "
+        "AND created > now() - make_interval(days => $2)), 0) + "
+        "COALESCE((SELECT sum(ref_reward) FROM done WHERE ref_id=$1 AND NOT refunded "
+        "AND created > now() - make_interval(days => $2)), 0)", uid, HOLD_DAYS)
+
+
+# ===================== УВЕДОМЛЕНИЯ О НОВЫХ ЗАДАНИЯХ =====================
+async def notify_loop():
+    while True:
+        await asyncio.sleep(NOTIFY_MINUTES * 60)
+        try:
+            await db.execute("DELETE FROM waiting WHERE since < now() - interval '7 days'")
+            rows = await db.fetch(
+                "SELECT w.data FROM waiting w JOIN users u ON u.id=w.user_id "
+                "WHERE NOT u.banned ORDER BY random() LIMIT 100")
+            for row in rows:
+                user = SimpleNamespace(**json.loads(row["data"]))
+                try:
+                    if (await load_tasks(user))["items"]:
+                        await db.execute("DELETE FROM waiting WHERE user_id=$1", user.id)
+                        await bot.send_message(user.id, "🔔 <b>Появились новые задания!</b>",
+                                               reply_markup=kb([("🎯 Открыть задания", "earn")]))
+                except Exception as e:
+                    log.warning("Уведомление %s: %s", user.id, e)
+                await asyncio.sleep(0.5)
+        except Exception as e:
+            log.warning("notify_loop: %s", e)
 
 
 # ===================== ОТПИСКИ =====================
@@ -473,7 +528,13 @@ class Gate(BaseMiddleware):
         await db.execute(
             "INSERT INTO users(id, ref_id) VALUES($1, (SELECT id FROM users WHERE id=$2 AND id<>$1)) "
             "ON CONFLICT DO NOTHING", user.id, int(found.group(1)) if found else None)
-        await db.execute("UPDATE users SET last_seen=now() WHERE id=$1", user.id)
+        banned = await db.fetchval("UPDATE users SET last_seen=now() WHERE id=$1 RETURNING banned", user.id)
+        if banned and user.id != ADMIN_ID:
+            if isinstance(event, CallbackQuery):
+                await event.answer("Ваш аккаунт заблокирован", show_alert=True)
+            else:
+                await message.answer("⛔ Ваш аккаунт заблокирован.")
+            return
         if user.id != ADMIN_ID and not await is_member(user.id):
             markup = kb([("📢 Подписаться", CHANNEL_URL)], [("✅ Проверить", "menu")])
             if isinstance(event, CallbackQuery):
@@ -488,10 +549,9 @@ async def own_left(event: ChatMemberUpdated):
     """Отписка от своих каналов."""
     if event.new_chat_member.status not in ("left", "kicked"):
         return
-    name = f"@{event.chat.username or ''}".lower()
-    for chat, _ in OWN_CHANNELS:
-        if chat == event.chat.id or str(chat).lower() == name:
-            await refund("own", event.new_chat_member.user.id, ads_id=str(chat))
+    uid = event.new_chat_member.user.id
+    for ads_id in (f"@{event.chat.username or ''}".lower(), str(event.chat.id)):
+        await refund("own", uid, ads_id=ads_id)
 
 
 dp.message.middleware(Gate())
@@ -514,9 +574,13 @@ async def menu(c: CallbackQuery):
 async def profile(c: CallbackQuery):
     await c.answer()
     u = await db.fetchrow("SELECT balance, subs FROM users WHERE id=$1", c.from_user.id)
+    hold = await on_hold(db, c.from_user.id)
+    available = max(u["balance"] - hold, Decimal(0))
     await c.message.edit_text(
         f"👤 <b>Профиль</b>\nID: <code>{c.from_user.id}</code>\n"
-        f"Баланс: <b>{money(u['balance'])} USDT</b>\nПодписок: {u['subs']}\nМинимальный вывод: {money(MIN_WITHDRAW)} USDT",
+        f"Баланс: <b>{money(u['balance'])} USDT</b>\n"
+        f"Доступно к выводу: <b>{money(available)} USDT</b>\n"
+        f"В холде ({HOLD_DAYS} дня): {money(hold)} USDT\nПодписок: {u['subs']}\nМинимальный вывод: {money(MIN_WITHDRAW)} USDT",
         reply_markup=kb([("💸 Вывод на CryptoBot", "withdraw")], [("⬅️ Меню", "menu")]))
 
 
@@ -601,8 +665,9 @@ async def stats(c: CallbackQuery):
         f"Оплачено заданий — <b>{r['tasks']}</b>\n"
         f"Всего начислено — <b>{money(r['earned'])} USDT</b>\n\n"
         f"💸 Выведено — <b>{money(r['out'])} USDT</b>\n\n"
-        f"📢 Наш канал: {CHANNEL_URL}",
-        kb([("📢 Канал " + BOT_NAME, CHANNEL_URL)], [("⬅️ Меню", "menu")]))
+        f"📢 Канал новостей: {CHANNEL_ID}\n"
+        f"💳 Канал выплат: {PAYOUT_CHANNEL}",
+        kb([("📢 Новости", CHANNEL_URL), ("💳 Выплаты", PAYOUT_URL)], [("⬅️ Меню", "menu")]))
 
 
 # ===================== ВЫВОД =====================
@@ -621,8 +686,11 @@ async def withdraw(c: CallbackQuery):
             if active:
                 await c.answer("У вас уже есть заявка в обработке", show_alert=True)
                 return
+            hold = await on_hold(con, uid)
+            balance = max(balance - hold, Decimal(0))
             if balance < MIN_WITHDRAW:
-                await c.answer(f"Минимальный вывод {money(MIN_WITHDRAW)} USDT. У вас {money(balance)} USDT", show_alert=True)
+                await c.answer(f"Минимум {money(MIN_WITHDRAW)} USDT. Доступно {money(balance)} USDT, "
+                               f"в холде {money(hold)} USDT", show_alert=True)
                 return
             balance = balance.quantize(Decimal("0.01"), rounding=ROUND_DOWN)
             await con.execute("UPDATE users SET balance=balance-$2 WHERE id=$1", uid, balance)
@@ -679,6 +747,175 @@ async def decide(c: CallbackQuery):
         log.warning("Не удалось уведомить: %s", e)
 
 
+# ===================== АДМИН-ПАНЕЛЬ =====================
+admin_state = {}
+background = set()
+IS_ADMIN = F.from_user.id == ADMIN_ID
+ADMIN_MENU = kb([("📊 Сводка", "adm:info"), ("👤 Пользователь", "adm:user")],
+                [("📢 Каналы в заданиях", "adm:chans")],
+                [("📣 Рассылка", "adm:cast")])
+CANCEL = kb([("✖️ Отмена", "adm:cancel")])
+
+
+async def user_card(uid):
+    u = await db.fetchrow("SELECT balance, subs, banned FROM users WHERE id=$1", uid)
+    if not u:
+        return "Пользователь не найден.", ADMIN_MENU
+    refs = await db.fetchval("SELECT count(*) FROM users WHERE ref_id=$1", uid)
+    out = await db.fetchval(
+        "SELECT COALESCE(sum(amount),0) FROM withdrawals WHERE user_id=$1 AND status='paid'", uid)
+    text = (f"👤 <code>{uid}</code>\nБаланс: <b>{money(u['balance'])} USDT</b>\n"
+            f"В холде: {money(await on_hold(db, uid))} USDT\nПодписок: {u['subs']}\n"
+            f"Рефералов: {refs}\nВыведено: {money(out)} USDT\nБан: {'да' if u['banned'] else 'нет'}")
+    return text, kb([("💰 Изменить баланс", f"adm:bal:{uid}")],
+                    [("✅ Разбанить" if u["banned"] else "⛔ Забанить", f"adm:ban:{uid}")],
+                    [("⬅️ Админка", "adm:cancel")])
+
+
+@dp.message(IS_ADMIN, F.text == "/admin")
+async def admin(m: Message):
+    admin_state.clear()
+    await m.answer("🛠 <b>Админ-панель</b>", reply_markup=ADMIN_MENU)
+
+
+async def channels_card():
+    rows, lines = [], []
+    for chat, _ in OWN_CHANNELS:
+        count = await db.fetchval(
+            "SELECT count(*) FROM done WHERE provider='own' AND ads_id=$1 AND paid AND NOT refunded", str(chat))
+        lines.append(f"{chat} — подписок: {count}")
+        rows.append([(f"🗑 Удалить {chat}", f"adm:chdel:{chat}")])
+    rows += [[("➕ Добавить канал", "adm:chadd")], [("⬅️ Админка", "adm:cancel")]]
+    return "📢 <b>Каналы в заданиях</b>\n\n" + ("\n".join(lines) or "Пока пусто."), kb(*rows)
+
+
+async def add_channel(text):
+    found = re.fullmatch(r"(?:@|(?:https://)?t\.me/)?([A-Za-z]\w{3,31})/?", text, re.ASCII)
+    if not found:
+        return "Нужен юзернейм, например @my_channel"
+    name = found.group(1).lower()
+    chat = f"@{name}"
+    if any(str(c).lower() == chat for c, _ in OWN_CHANNELS):
+        return f"{chat} уже в заданиях."
+    if chat == CHANNEL_ID.lower():
+        return "Это канал проекта: на него и так все подписаны."
+    try:
+        info = await bot.get_chat(chat)
+        me = await bot.get_chat_member(chat, bot.id)
+    except Exception as e:
+        return f"Не вижу {chat}. Добавьте бота админом и повторите. ({html.escape(str(e))})"
+    if info.type not in ("channel", "supergroup") or me.status != "administrator":
+        return f"Сделайте бота админом в канале {chat} и повторите."
+    url = f"https://t.me/{name}"
+    await db.execute("INSERT INTO own_channels VALUES($1,$2) ON CONFLICT DO NOTHING", chat, url)
+    OWN_CHANNELS.append((chat, url))
+    return f"✅ {chat} добавлен в задания."
+
+
+async def broadcast(chat_id, message_id):
+    ok = fail = 0
+    for r in await db.fetch("SELECT id FROM users WHERE NOT banned"):
+        try:
+            try:
+                await bot.copy_message(r["id"], chat_id, message_id)
+            except TelegramRetryAfter as e:
+                await asyncio.sleep(e.retry_after)
+                await bot.copy_message(r["id"], chat_id, message_id)
+            ok += 1
+        except Exception:
+            fail += 1
+        await asyncio.sleep(0.05)
+    await bot.send_message(ADMIN_ID, f"📣 Рассылка завершена. Доставлено: {ok}, не доставлено: {fail}.")
+
+
+@dp.callback_query(IS_ADMIN, F.data.startswith("adm:"))
+async def admin_click(c: CallbackQuery):
+    _, action, *arg = c.data.split(":")
+    await c.answer()
+    if action == "send":
+        message_id = admin_state.pop("cast", None)
+        if not message_id:
+            await edit(c.message, "Эта рассылка уже запущена или отменена.", ADMIN_MENU)
+            return
+        await edit(c.message, "📣 Рассылка запущена.", ADMIN_MENU)
+        task = asyncio.create_task(broadcast(c.message.chat.id, message_id))
+        background.add(task)
+        task.add_done_callback(background.discard)
+        return
+    admin_state.clear()
+    if action == "cancel":
+        await edit(c.message, "🛠 <b>Админ-панель</b>", ADMIN_MENU)
+    elif action == "info":
+        r = await db.fetchrow("""SELECT
+            (SELECT count(*) FROM users) AS users,
+            (SELECT count(*) FROM users WHERE banned) AS banned,
+            (SELECT count(*) FROM waiting) AS waiting,
+            (SELECT COALESCE(sum(balance),0) FROM users) AS balances,
+            (SELECT count(*) FROM withdrawals WHERE status IN ('pending','approved')) AS pending""")
+        await edit(c.message,
+                   f"Пользователей: {r['users']}\nЗабанено: {r['banned']}\nЖдут заданий: {r['waiting']}\n"
+                   f"Балансы всех: {money(r['balances'])} USDT\nОткрытых заявок: {r['pending']}", ADMIN_MENU)
+    elif action == "chans":
+        await edit(c.message, *await channels_card())
+    elif action == "chadd":
+        admin_state["mode"] = "chan"
+        await edit(c.message, "Сначала добавьте бота админом в канал, потом пришлите его @юзернейм.", CANCEL)
+    elif action == "chdel":
+        await db.execute("DELETE FROM own_channels WHERE chat=$1", arg[0])
+        OWN_CHANNELS[:] = [(chat, url) for chat, url in OWN_CHANNELS if str(chat) != arg[0]]
+        await edit(c.message, *await channels_card())
+    elif action == "user":
+        admin_state["mode"] = "user"
+        await edit(c.message, "Пришлите ID пользователя.", CANCEL)
+    elif action == "cast":
+        admin_state["mode"] = "cast"
+        await edit(c.message, "Пришлите сообщение для рассылки (текст, фото или видео).", CANCEL)
+    elif action == "bal":
+        admin_state.update(mode="bal", uid=int(arg[0]))
+        await edit(c.message, "Пришлите сумму: 0.5 чтобы добавить, -0.5 чтобы списать.", CANCEL)
+    elif action == "ban":
+        uid = int(arg[0])
+        await db.execute("UPDATE users SET banned = NOT banned WHERE id=$1", uid)
+        await edit(c.message, *await user_card(uid))
+
+
+@dp.message(IS_ADMIN, lambda m: "mode" in admin_state and not m.reply_to_message)
+async def admin_input(m: Message):
+    mode = admin_state["mode"]
+    text = (m.text or "").strip()
+    if mode == "cast":
+        admin_state.clear()
+        admin_state["cast"] = m.message_id
+        await m.answer("Отправить это всем?", reply_markup=kb([("✅ Отправить", "adm:send")],
+                                                             [("✖️ Отмена", "adm:cancel")]))
+        return
+    if mode == "chan":
+        admin_state.clear()
+        result = await add_channel(text)
+        card, markup = await channels_card()
+        await m.answer(f"{result}\n\n{card}", reply_markup=markup)
+        return
+    if mode == "user":
+        if not text.isdigit() or len(text) > 18:
+            await m.answer("Нужен числовой ID.", reply_markup=CANCEL)
+            return
+        uid = int(text)
+    else:
+        try:
+            amount = Decimal(text.replace(",", "."))
+            if not amount.is_finite() or abs(amount) > 100000:
+                raise InvalidOperation
+        except InvalidOperation:
+            await m.answer("Нужна сумма, например 0.5 или -0.5", reply_markup=CANCEL)
+            return
+        uid = admin_state["uid"]
+        await db.execute("UPDATE users SET balance=balance+$2 WHERE id=$1",
+                         uid, amount.quantize(Decimal("0.00001")))
+    admin_state.clear()
+    card, markup = await user_card(uid)
+    await m.answer(card, reply_markup=markup)
+
+
 @dp.message(F.from_user.id == ADMIN_ID, F.reply_to_message, F.text)
 async def send_check(m: Message):
     found = re.search(r"#(\d+)", m.reply_to_message.text or "")
@@ -703,6 +940,12 @@ async def send_check(m: Message):
         return
     await db.execute("UPDATE withdrawals SET status='paid', link=$2 WHERE id=$1", wid, link)
     await m.answer(f"Чек по заявке №{wid} отправлен.")
+    try:
+        await bot.send_message(
+            PAYOUT_CHANNEL, f"💸 Пользователь вывел из {BOT_USERNAME} <b>{money(row['amount'])} $</b>\n"
+                            f"Наш канал {CHANNEL_ID}")
+    except Exception as e:
+        await m.answer(f"⚠️ В канал выплат не отправилось: {html.escape(str(e))}")
 
 
 @dp.message(F.from_user.id == ADMIN_ID, F.text == "/api")
@@ -732,8 +975,10 @@ async def other(m: Message):
 async def main():
     global http
     await init_db()
+    await load_channels()
     async with aiohttp.ClientSession(timeout=aiohttp.ClientTimeout(total=15)) as http:
         await start_webhooks()
+        notifier = asyncio.create_task(notify_loop())
         await bot.delete_webhook()
         await dp.start_polling(bot)
 
