@@ -15,8 +15,9 @@ import asyncpg
 from aiohttp import web
 from aiogram import BaseMiddleware, Bot, Dispatcher, F
 from aiogram.client.default import DefaultBotProperties
+from aiogram.exceptions import TelegramBadRequest
 from aiogram.filters import CommandStart
-from aiogram.types import CallbackQuery, ForceReply, InlineKeyboardButton, InlineKeyboardMarkup, Message
+from aiogram.types import CallbackQuery, ChatMemberUpdated, ForceReply, InlineKeyboardButton, InlineKeyboardMarkup, Message
 
 # ===================== НАСТРОЙКИ =====================
 BOT_TOKEN = "8852402958:AAFSRwT8opVM8BNOuwVq42cNFUuMRAZCTec"
@@ -25,14 +26,19 @@ CHANNEL_ID = "@velrum_money"              # канал проекта (бот д
 CHANNEL_URL = "https://t.me/velrum_money"
 DATABASE_URL = "postgresql://neondb_owner:npg_W68skquPXcxb@ep-withered-wind-bny6jwth-pooler.c-10.us-east-2.aws.neon.tech/neondb?sslmode=require&channel_binding=require"
 
-PIARFLOW_KEY = "mOJzZIJQpW3X4oCDRp89M4RVmH2_gSpE"            # API key бота; пусто "8852402958:AAFSRwT8opVM8BNOuwVq42cNFUuMRAZCTec" = отключить
+PIARFLOW_KEY = "mOJzZIJQpW3X4oCDRp89M4RVmH2_gSpE"            # пусто "" = отключить
 TRAFSLY_KEY = "at_8fa4468b622f89c798acc9581dc78c7f"              # токен вида at_...
-MGRAM_KEY = "mOJzZIJQpW3X4oCDRp89M4RVmH2_gSpE"
+MGRAM_KEY = "7f887940952acdb06a96361c334edc753f006814e32cbe2cb299a429bfe6d072"
 
-REWARD = Decimal("0.005")                 # $ за 1 подписку
+REWARD = Decimal("0.008")                 # USDT за 1 задание
 REF_PERCENT = Decimal("15")               # % пригласившему (сверху, не из заработка друга)
 HOLD_DAYS = 2                             # отписался раньше - списываем
-MIN_WITHDRAW = Decimal("1.00")            # $ минимальный вывод
+MIN_WITHDRAW = Decimal("0.05")            # USDT минимальный вывод
+BOT_NAME = "Velrum"
+PAGE_SIZE = 5                             # заданий на странице
+# свои каналы в заданиях (бот должен быть в них админом), пример:
+# OWN_CHANNELS = [("@my_channel", "https://t.me/my_channel")]
+OWN_CHANNELS = []
 # --- вебхуки отписок ---
 # адрес и порт Render задаёт сам, заполнять не нужно
 PUBLIC_URL = os.getenv("RENDER_EXTERNAL_URL", "").rstrip("/")
@@ -53,9 +59,11 @@ locks = defaultdict(asyncio.Lock)         # защита от двойных н�
 
 
 def money(x):
-    """0.00500 -> 0.005"""
+    """0.00800 -> 0,008"""
     text = f"{x:f}"
-    return text.rstrip("0").rstrip(".") if "." in text else text
+    if "." in text:
+        text = text.rstrip("0").rstrip(".")
+    return text.replace(".", ",")
 
 
 def kb(*rows):
@@ -66,8 +74,21 @@ def kb(*rows):
         for t, d in row] for row in rows])
 
 
-MENU = kb([("💰 Заработать", "earn")], [("👤 Профиль", "profile")], [("👥 Рефералы", "refs")])
+MENU = kb([("🎯 Задания", "earn")],
+          [("👤 Профиль", "profile"), ("👥 Рефералы", "refs")],
+          [("📊 Статистика", "stats")],
+          [("📢 Наш канал", CHANNEL_URL)])
 BACK = kb([("⬅️ Меню", "menu")])
+MENU_TEXT = (f"💎 <b>{BOT_NAME}</b>\n\nВыполняй задания, приглашай друзей "
+             f"и получай <b>USDT</b> на CryptoBot.")
+
+
+async def edit(message: Message, text, markup):
+    try:
+        await message.edit_text(text, reply_markup=markup, disable_web_page_preview=True)
+    except TelegramBadRequest as e:
+        if "not modified" not in str(e):
+            raise
 
 
 # ===================== БАЗА ДАННЫХ =====================
@@ -102,6 +123,10 @@ async def init_db():
     ALTER TABLE users ADD COLUMN IF NOT EXISTS ref_earned NUMERIC(12,5) NOT NULL DEFAULT 0;
     ALTER TABLE done ADD COLUMN IF NOT EXISTS ref_id BIGINT;
     ALTER TABLE done ADD COLUMN IF NOT EXISTS ref_reward NUMERIC(12,5) NOT NULL DEFAULT 0;
+    ALTER TABLE users ADD COLUMN IF NOT EXISTS created TIMESTAMPTZ DEFAULT now();
+    ALTER TABLE users ADD COLUMN IF NOT EXISTS last_seen TIMESTAMPTZ DEFAULT now();
+    INSERT INTO settings SELECT 'started', COALESCE(min(created), now())::text FROM done
+        ON CONFLICT DO NOTHING;
     """)
 
 
@@ -113,7 +138,6 @@ async def finish_task(uid, task, pay: bool) -> bool:
             "INSERT INTO done(user_id,link,paid,provider,ads_id,reward) VALUES($1,$2,$3,$4,$5,$6) "
             "ON CONFLICT DO NOTHING RETURNING 1",
             uid, task["link"], pay, task["provider"], ads_id, REWARD if pay else Decimal(0))
-        await c.execute("DELETE FROM current_task WHERE user_id=$1", uid)
         if new and pay:
             ref = await c.fetchval(
                 "UPDATE users SET balance=balance+$2, subs=subs+1 WHERE id=$1 RETURNING ref_id", uid, REWARD)
@@ -201,43 +225,88 @@ async def check_mgram(uid, task):
     return "wait"
 
 
+async def in_chat(chat, uid):
+    m = await bot.get_chat_member(chat, uid)
+    return m.status in ("creator", "administrator", "member") or bool(getattr(m, "is_member", False))
+
+
+async def get_own(user, done):
+    tasks = []
+    for chat, url in OWN_CHANNELS:
+        if url in done:
+            continue
+        try:
+            if not await in_chat(chat, user.id):
+                tasks.append({"link": url, "chat": chat, "ads_id": str(chat)})
+        except Exception as e:
+            log.warning("own %s: %s", chat, e)
+    return tasks
+
+
+async def check_own(uid, task):
+    return "paid" if await in_chat(task["chat"], uid) else "wait"
+
+
 PROVIDERS = {  # порядок = приоритет
+    "own": (OWN_CHANNELS, get_own, check_own),
     "piarflow": (PIARFLOW_KEY, get_piarflow, check_piarflow),
     "trafsly": (TRAFSLY_KEY, get_trafsly, check_trafsly),
     "mgram": (MGRAM_KEY, get_mgram, check_mgram),
 }
 
 
-async def next_task(user):
+def tid(task):
+    return hashlib.sha1(task["link"].encode()).hexdigest()[:12]
+
+
+async def load_tasks(user):
+    """Собирает задания всех сервисов по порядку. Возвращает страницу и общее число."""
     done = [r["link"] for r in await db.fetch(
         "SELECT link FROM done WHERE user_id=$1 ORDER BY created", user.id)]
+    found = {}
     for name, (key, get, _) in PROVIDERS.items():
         if not key:
             continue
         try:
             for task in await get(user, done):
-                # боты в задачах не нужны: только каналы
-                if task.get("type") == "bot" or task["link"] in done:
-                    continue
-                task["provider"] = name
-                await db.execute(
-                    "INSERT INTO current_task VALUES($1,$2) "
-                    "ON CONFLICT(user_id) DO UPDATE SET data=$2", user.id, json.dumps(task))
-                return task
+                if task.get("type") != "bot" and task["link"] not in done:
+                    found.setdefault(task["link"], {**task, "provider": name})
         except Exception as e:
             log.warning("%s: %s", name, e)
-    return None
+    return {"total": len(found), "items": list(found.values())[:PAGE_SIZE]}
 
 
-async def show_task(message: Message, user, prefix=""):
-    task = await next_task(user)
-    if not task:
-        await message.edit_text(prefix + NO_TASKS, reply_markup=BACK)
+async def save_page(uid, page):
+    await db.execute("INSERT INTO current_task VALUES($1,$2) "
+                     "ON CONFLICT(user_id) DO UPDATE SET data=$2", uid, json.dumps(page))
+
+
+async def get_page(uid):
+    raw = await db.fetchval("SELECT data FROM current_task WHERE user_id=$1", uid)
+    page = json.loads(raw) if raw else {}
+    return page if "items" in page else {"total": 0, "items": []}
+
+
+async def show_tasks(message: Message, user, page=None, note=""):
+    if not page or not page["items"]:
+        page = await load_tasks(user)
+    await save_page(user.id, page)
+    items = page["items"]
+    if not items:
+        await edit(message, note + NO_TASKS,
+                   kb([("↻ Обновить задания", "earn")], [("⬅️ Меню", "menu")]))
         return
-    await message.edit_text(
-        f"{prefix}📢 Подпишитесь на канал и нажмите «Проверить».\nНаграда: <b>${money(REWARD)}</b>",
-        reply_markup=kb([("➕ Подписаться", task["link"])],
-                        [("✅ Проверить", "check")], [("⬅️ Меню", "menu")]))
+    text = (f"{note}🎯 <b>Задания</b> · Осталось {page['total']}\n\n"
+            f"С наградой — <b>{len(items)}</b> по <b>{money(REWARD)} USDT</b>\n"
+            f"Ожидаемая прибыль — <b>{money(REWARD * len(items))} USDT</b>\n\n"
+            f"Открой задание, выполни условия и нажми <b>«Проверить»</b>.\n\n"
+            f"Сохраняй подписку <b>{HOLD_DAYS} суток</b>. "
+            f"Штраф за раннюю отписку — {money(REWARD)} USDT.")
+    rows = [[(f"🏷 {BOT_NAME} +{money(REWARD)}", t["link"]), ("✅ Проверить", f"chk:{tid(t)}")]
+            for t in items]
+    rows += [[("✅ Проверить все на странице", "chkall")],
+             [("↻ Обновить задания", "earn")], [("⬅️ Меню", "menu")]]
+    await edit(message, text, kb(*rows))
 
 
 # ===================== ОТПИСКИ =====================
@@ -260,7 +329,7 @@ async def refund(provider, uid, link=None, ads_id=None):
                     r["ref_id"], r["ref_reward"])
     log.info("Отписка %s uid=%s: списано %s", provider, uid, total)
     try:
-        await bot.send_message(uid, f"⚠️ Вы отписались от канала раньше {HOLD_DAYS} дней. Списано ${money(total)}.")
+        await bot.send_message(uid, f"⚠️ Вы отписались от канала раньше {HOLD_DAYS} дней. Списано {money(total)} USDT.")
     except Exception as e:
         log.warning("Не удалось уведомить: %s", e)
 
@@ -357,13 +426,25 @@ class Gate(BaseMiddleware):
         await db.execute(
             "INSERT INTO users(id, ref_id) VALUES($1, (SELECT id FROM users WHERE id=$2 AND id<>$1)) "
             "ON CONFLICT DO NOTHING", user.id, int(found.group(1)) if found else None)
+        await db.execute("UPDATE users SET last_seen=now() WHERE id=$1", user.id)
         if user.id != ADMIN_ID and not await is_member(user.id):
             markup = kb([("📢 Подписаться", CHANNEL_URL)], [("✅ Проверить", "menu")])
             if isinstance(event, CallbackQuery):
                 await event.answer("Сначала подпишитесь на канал проекта", show_alert=True)
-            await message.answer("Для работы с ботом подпишитесь на канал проекта:", reply_markup=markup)
+            await message.answer(f"💎 Для работы с {BOT_NAME} подпишитесь на наш канал:", reply_markup=markup)
             return
         return await handler(event, data)
+
+
+@dp.chat_member()
+async def own_left(event: ChatMemberUpdated):
+    """Отписка от своих каналов."""
+    if event.new_chat_member.status not in ("left", "kicked"):
+        return
+    name = f"@{event.chat.username or ''}".lower()
+    for chat, _ in OWN_CHANNELS:
+        if chat == event.chat.id or str(chat).lower() == name:
+            await refund("own", event.new_chat_member.user.id, ads_id=str(chat))
 
 
 dp.message.middleware(Gate())
@@ -373,13 +454,13 @@ dp.callback_query.middleware(Gate())
 # ===================== ПОЛЬЗОВАТЕЛЬ =====================
 @dp.message(CommandStart())
 async def start(m: Message):
-    await m.answer("👋 Добро пожаловать! Подписывайтесь на каналы и получайте $.", reply_markup=MENU)
+    await m.answer(MENU_TEXT, reply_markup=MENU)
 
 
 @dp.callback_query(F.data == "menu")
 async def menu(c: CallbackQuery):
     await c.answer()
-    await c.message.edit_text("Главное меню:", reply_markup=MENU)
+    await edit(c.message, MENU_TEXT, MENU)
 
 
 @dp.callback_query(F.data == "profile")
@@ -388,7 +469,7 @@ async def profile(c: CallbackQuery):
     u = await db.fetchrow("SELECT balance, subs FROM users WHERE id=$1", c.from_user.id)
     await c.message.edit_text(
         f"👤 <b>Профиль</b>\nID: <code>{c.from_user.id}</code>\n"
-        f"Баланс: <b>${money(u['balance'])}</b>\nПодписок: {u['subs']}\nМинимальный вывод: ${money(MIN_WITHDRAW)}",
+        f"Баланс: <b>{money(u['balance'])} USDT</b>\nПодписок: {u['subs']}\nМинимальный вывод: {money(MIN_WITHDRAW)} USDT",
         reply_markup=kb([("💸 Вывод на CryptoBot", "withdraw")], [("⬅️ Меню", "menu")]))
 
 
@@ -401,7 +482,7 @@ async def refs(c: CallbackQuery):
     link = f"https://t.me/{(await bot.me()).username}?start=ref{uid}"
     await c.message.edit_text(
         f"👥 <b>Рефералы</b>\nВы получаете {money(REF_PERCENT)}% от заработка приглашённых.\n\n"
-        f"Ваша ссылка:\n<code>{link}</code>\n\nПриглашено: {count}\nЗаработано: ${money(earned)}",
+        f"Ваша ссылка:\n<code>{link}</code>\n\nПриглашено: {count}\nЗаработано: {money(earned)} USDT",
         reply_markup=kb([("📤 Поделиться", f"https://t.me/share/url?url={link}")], [("⬅️ Меню", "menu")]))
 
 
@@ -409,31 +490,67 @@ async def refs(c: CallbackQuery):
 async def earn(c: CallbackQuery):
     await c.answer()
     async with locks[c.from_user.id]:
-        await show_task(c.message, c.from_user)
+        await show_tasks(c.message, c.from_user)
 
 
-@dp.callback_query(F.data == "check")
+@dp.callback_query((F.data == "chkall") | F.data.startswith("chk:"))
 async def check(c: CallbackQuery):
     uid = c.from_user.id
     async with locks[uid]:
-        raw = await db.fetchval("SELECT data FROM current_task WHERE user_id=$1", uid)
-        if not raw:
-            await c.answer("Задание устарело, нажмите «Заработать»", show_alert=True)
+        page = await get_page(uid)
+        targets = [t for t in page["items"] if c.data in ("chkall", f"chk:{tid(t)}")]
+        if not targets:
+            await c.answer("Задание устарело, нажмите «Обновить задания»", show_alert=True)
             return
-        task = json.loads(raw)
-        try:
-            result = await PROVIDERS[task["provider"]][2](uid, task)
-        except Exception as e:
-            log.warning("check %s: %s", task["provider"], e)
-            await c.answer("Сервис временно недоступен, попробуйте чуть позже", show_alert=True)
+        paid = closed = 0
+        for task in targets:
+            try:
+                result = await PROVIDERS[task["provider"]][2](uid, task)
+            except Exception as e:
+                log.warning("check %s: %s", task["provider"], e)
+                continue
+            if result == "wait":
+                continue
+            if await finish_task(uid, task, result == "paid"):
+                paid += 1
+            else:
+                closed += 1
+            page["items"].remove(task)
+            page["total"] -= 1
+        if not paid and not closed:
+            await c.answer("Подписка пока не найдена. Подпишитесь и проверьте ещё раз.", show_alert=True)
             return
-        if result == "wait":
-            await c.answer("Подписка не найдена. Подпишитесь и проверьте ещё раз.", show_alert=True)
-            return
-        paid = await finish_task(uid, task, result == "paid")
         await c.answer()
-        await show_task(c.message, c.from_user,
-                        f"✅ Начислено ${money(REWARD)}\n\n" if paid else "ℹ️ Это задание не оплачивается.\n\n")
+        note = f"✅ Начислено <b>{money(REWARD * paid)} USDT</b>\n\n" if paid else \
+               "ℹ️ Задание не оплачивается и убрано.\n\n"
+        await show_tasks(c.message, c.from_user, page, note)
+
+
+@dp.callback_query(F.data == "stats")
+async def stats(c: CallbackQuery):
+    await c.answer()
+    r = await db.fetchrow("""SELECT
+        (SELECT now()::date - value::timestamptz::date + 1 FROM settings WHERE key='started') AS days,
+        (SELECT count(*) FROM users) AS users,
+        (SELECT count(*) FROM users WHERE created::date = now()::date) AS today,
+        (SELECT count(*) FROM users WHERE last_seen > now() - interval '24 hours') AS active,
+        (SELECT count(*) FROM users WHERE ref_id IS NOT NULL) AS invited,
+        (SELECT count(*) FROM done WHERE paid AND NOT refunded) AS tasks,
+        (SELECT COALESCE(sum(reward + ref_reward), 0) FROM done WHERE paid AND NOT refunded) AS earned,
+        (SELECT COALESCE(sum(amount), 0) FROM withdrawals WHERE status='paid') AS out""")
+    await edit(c.message,
+        f"📊 <b>Статистика {BOT_NAME}</b>\n\n"
+        f"Дней с запуска — <b>{r['days']}</b>\n"
+        f"Всего пользователей — <b>{r['users']}</b>\n"
+        f"Новых сегодня — <b>{r['today']}</b>\n"
+        f"Активных за 24 часа — <b>{r['active']}</b>\n"
+        f"По приглашению — <b>{r['invited']}</b>\n\n"
+        f"💰 <b>Награды</b>\n"
+        f"Оплачено заданий — <b>{r['tasks']}</b>\n"
+        f"Всего начислено — <b>{money(r['earned'])} USDT</b>\n\n"
+        f"💸 Выведено — <b>{money(r['out'])} USDT</b>\n\n"
+        f"📢 Наш канал: {CHANNEL_URL}",
+        kb([("📢 Канал " + BOT_NAME, CHANNEL_URL)], [("⬅️ Меню", "menu")]))
 
 
 # ===================== ВЫВОД =====================
@@ -453,19 +570,19 @@ async def withdraw(c: CallbackQuery):
                 await c.answer("У вас уже есть заявка в обработке", show_alert=True)
                 return
             if balance < MIN_WITHDRAW:
-                await c.answer(f"Минимальный вывод ${money(MIN_WITHDRAW)}. У вас ${money(balance)}", show_alert=True)
+                await c.answer(f"Минимальный вывод {money(MIN_WITHDRAW)} USDT. У вас {money(balance)} USDT", show_alert=True)
                 return
             balance = balance.quantize(Decimal("0.01"), rounding=ROUND_DOWN)
             await con.execute("UPDATE users SET balance=balance-$2 WHERE id=$1", uid, balance)
             wid = await con.fetchval(
                 "INSERT INTO withdrawals(user_id,amount) VALUES($1,$2) RETURNING id", uid, balance)
     await c.answer()
-    await c.message.edit_text(f"⏳ Заявка №{wid} на ${money(balance)} отправлена админу.", reply_markup=BACK)
+    await c.message.edit_text(f"⏳ Заявка №{wid} на {money(balance)} USDT отправлена админу.", reply_markup=BACK)
     name = html.escape(c.from_user.full_name)
     try:
         await bot.send_message(
             ADMIN_ID, f"💸 Заявка №{wid}\n<a href='tg://user?id={uid}'>{name}</a> "
-                      f"(<code>{uid}</code>)\nСумма: <b>${money(balance)}</b>", reply_markup=admin_kb(wid))
+                      f"(<code>{uid}</code>)\nСумма: <b>{money(balance)} USDT</b>", reply_markup=admin_kb(wid))
     except Exception as e:
         log.error("Админ не получил заявку %s (напишите боту /start): %s", wid, e)
 
@@ -486,9 +603,9 @@ async def decide(c: CallbackQuery):
             "SELECT u.balance FROM users u JOIN withdrawals w ON w.user_id=u.id WHERE w.id=$1", wid)
         if debt < 0:
             await c.message.answer(
-                f"⚠️ После заявки были отписки, долг пользователя ${money(-debt)}. Лучше нажать «Отклонить».")
+                f"⚠️ После заявки были отписки, долг пользователя {money(-debt)} USDT. Лучше нажать «Отклонить».")
         await c.message.answer(
-            f"Заявка #{wid} на ${money(row['amount'])}. Ответьте на это сообщение ссылкой на чек.",
+            f"Заявка #{wid} на {money(row['amount'])} USDT. Ответьте на это сообщение ссылкой на чек.",
             reply_markup=ForceReply())
         return
     async with db.acquire() as con, con.transaction():
@@ -505,7 +622,7 @@ async def decide(c: CallbackQuery):
     await c.message.edit_text(f"❌ Заявка №{wid} отклонена, деньги возвращены на баланс.")
     try:
         await bot.send_message(row["user_id"],
-                               f"❌ Заявка на вывод ${money(row['amount'])} отклонена. Сумма возвращена на баланс.")
+                               f"❌ Заявка на вывод {money(row['amount'])} USDT отклонена. Сумма возвращена на баланс.")
     except Exception as e:
         log.warning("Не удалось уведомить: %s", e)
 
@@ -527,7 +644,7 @@ async def send_check(m: Message):
         return
     try:
         await bot.send_message(
-            row["user_id"], f"✅ Успешный вывод ${money(row['amount'])}!\nСсылка на чек: {html.escape(link)}",
+            row["user_id"], f"✅ Успешный вывод {money(row['amount'])} USDT!\nСсылка на чек: {html.escape(link)}",
             reply_markup=kb([("🎁 Получить чек", link)]))
     except Exception as e:
         await m.answer(f"Не удалось отправить пользователю: {html.escape(str(e))}")
@@ -538,7 +655,7 @@ async def send_check(m: Message):
 
 @dp.message()
 async def other(m: Message):
-    await m.answer("Главное меню:", reply_markup=MENU)
+    await m.answer(MENU_TEXT, reply_markup=MENU)
 
 
 async def main():
