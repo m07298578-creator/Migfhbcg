@@ -29,6 +29,7 @@ DATABASE_URL = "postgresql://neondb_owner:npg_W68skquPXcxb@ep-withered-wind-bny6
 PIARFLOW_KEY = "mOJzZIJQpW3X4oCDRp89M4RVmH2_gSpE"            # пусто "" = отключить
 TRAFSLY_KEY = "at_8fa4468b622f89c798acc9581dc78c7f"              # токен вида at_...
 MGRAM_KEY = "7f887940952acdb06a96361c334edc753f006814e32cbe2cb299a429bfe6d072"
+TGRASS_KEY = "98eb04a638474beaa975c81679f4f2b7"                           # API-ключ из @tgrassbot, пусто = отключено
 
 REWARD = Decimal("0.008")                 # USDT за 1 задание
 REF_PERCENT = Decimal("15")               # % пригласившему (сверху, не из заработка друга)
@@ -152,9 +153,18 @@ async def finish_task(uid, task, pay: bool) -> bool:
 
 
 # ===================== API СЕРВИСОВ =====================
+LAST = {}                                 # последние ответы сервисов для команды /api
+
+
 async def post(url, headers, body):
+    body = {k: v for k, v in body.items() if v is not None}
     async with http.post(url, headers=headers, json=body) as r:
-        data = await r.json(content_type=None)
+        text = await r.text()
+        LAST[url.split("/")[2]] = f"{r.status}: {text[:600]}"
+        try:
+            data = json.loads(text)
+        except ValueError:
+            raise RuntimeError(f"{r.status}: не JSON: {text[:200]}")
         if r.status >= 400:
             raise RuntimeError(f"{r.status}: {data}")
         return data
@@ -225,6 +235,32 @@ async def check_mgram(uid, task):
     return "wait"
 
 
+async def tgrass_offers(user):
+    return await post("https://tgrass.space/offers", {"Auth": TGRASS_KEY}, {
+        "tg_user_id": user.id, "tg_login": user.username,
+        "lang": user.language_code or "ru",            # обязательное поле
+        "is_premium": bool(user.is_premium), "offers_limit": 10})
+
+
+async def get_tgrass(user, done):
+    d = await tgrass_offers(user)
+    return [{"link": o["link"], "offer_id": o["offer_id"], "ads_id": str(o["offer_id"])}
+            for o in d.get("offers") or []
+            if o.get("type") == "channel" and not o.get("subscribed") and o.get("price", 1) != 0]
+
+
+async def check_tgrass(uid, task):
+    d = await post("https://tgrass.space/check", {"Auth": TGRASS_KEY},
+                   {"tg_user_id": uid, "offer_id": task["offer_id"]})
+    log.info("tgrass check %s: %s", uid, d)
+    status = d.get("status")
+    if status == "subscribed":
+        return "closed" if d.get("is_fake") else "paid"
+    if status in ("offer_not_found", "offer_expired"):
+        return "closed"
+    return "wait"
+
+
 async def in_chat(chat, uid):
     m = await bot.get_chat_member(chat, uid)
     return m.status in ("creator", "administrator", "member") or bool(getattr(m, "is_member", False))
@@ -252,6 +288,7 @@ PROVIDERS = {  # порядок = приоритет
     "piarflow": (PIARFLOW_KEY, get_piarflow, check_piarflow),
     "trafsly": (TRAFSLY_KEY, get_trafsly, check_trafsly),
     "mgram": (MGRAM_KEY, get_mgram, check_mgram),
+    "tgrass": (TGRASS_KEY, get_tgrass, check_tgrass),
 }
 
 
@@ -372,6 +409,14 @@ async def hook_mgram(request):
     return web.json_response({"ok": True})
 
 
+async def hook_tgrass(request):
+    d = await request.json()
+    log.info("webhook tgrass: %s", d)
+    if d.get("status") == "unsubscribed":
+        await refund("tgrass", int(d["tg_user_id"]), link=str(d["offer_link"]))
+    return web.json_response({"ok": True})
+
+
 async def start_webhooks():
     base = f"/wh/{WEBHOOK_SECRET}"
     app = web.Application()
@@ -383,6 +428,7 @@ async def start_webhooks():
     app.router.add_post(f"{base}/piarflow", hook_piarflow)
     app.router.add_post(f"{base}/trafsly", hook_trafsly)
     app.router.add_post(f"{base}/mgram", hook_mgram)
+    app.router.add_post(f"{base}/tgrass", hook_tgrass)
     runner = web.AppRunner(app, access_log=None)
     await runner.setup()
     await web.TCPSite(runner, "0.0.0.0", WEB_PORT).start()
@@ -392,6 +438,7 @@ async def start_webhooks():
         return
     log.info("PiarFlow: %s%s/piarflow", PUBLIC_URL, base)
     log.info("Trafsly: %s%s/trafsly", PUBLIC_URL, base)
+    log.info("TGrass (webhook отписки): %s%s/tgrass", PUBLIC_URL, base)
     if MGRAM_KEY:
         try:
             d = await post("https://api.mgram.biz/tasks/webhook", bearer(MGRAM_KEY),
@@ -511,6 +558,11 @@ async def check(c: CallbackQuery):
                 continue
             if result == "wait":
                 continue
+            if task["provider"] == "tgrass" and result == "paid":
+                try:
+                    await tgrass_offers(c.from_user)
+                except Exception as e:
+                    log.warning("tgrass offers: %s", e)
             if await finish_task(uid, task, result == "paid"):
                 paid += 1
             else:
@@ -651,6 +703,25 @@ async def send_check(m: Message):
         return
     await db.execute("UPDATE withdrawals SET status='paid', link=$2 WHERE id=$1", wid, link)
     await m.answer(f"Чек по заявке №{wid} отправлен.")
+
+
+@dp.message(F.from_user.id == ADMIN_ID, F.text == "/api")
+async def api_test(m: Message):
+    """Проверка всех сервисов: сколько заданий и что ответил каждый."""
+    hosts = {"piarflow": "piarflow.com", "trafsly": "api.trafsly.com", "mgram": "api.mgram.biz", "tgrass": "tgrass.space"}
+    for name, (key, get, _) in PROVIDERS.items():
+        if name not in hosts:
+            continue
+        if not key:
+            await m.answer(f"{name}: ключ не задан")
+            continue
+        LAST.pop(hosts[name], None)
+        try:
+            result = f"заданий: {len(await get(m.from_user, []))}"
+        except Exception as e:
+            result = f"ОШИБКА {type(e).__name__}: {str(e)[:300]}"
+        raw = LAST.get(hosts[name], "ответа нет")
+        await m.answer(f"<b>{name}</b> — {html.escape(result)}\n<code>{html.escape(raw)}</code>")
 
 
 @dp.message()
