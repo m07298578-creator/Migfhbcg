@@ -13,7 +13,7 @@ from aiogram.types import (BufferedInputFile, CallbackQuery, FSInputFile,
 # ══════════ ВСТАВЬ СВОИ ДАННЫЕ ══════════
 BOT_TOKEN = "9236776218:AAHcPULRdaCeGnghhCAdieNIgLf-kTrx_Qc"
 ADMIN_ID = 8698662234          # твой ID (узнать: @userinfobot)
-PRICE = "5$"
+PRICE = "3$"
 # ════════════════════════════════════════
 
 BASE = Path(__file__).parent
