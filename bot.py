@@ -5,6 +5,7 @@ import html
 import json
 import logging
 import os
+import random
 import re
 import time
 from collections import defaultdict
@@ -34,7 +35,7 @@ DATABASE_URL = "postgresql://neondb_owner:npg_W68skquPXcxb@ep-withered-wind-bny6
 PIARFLOW_KEY = "mOJzZIJQpW3X4oCDRp89M4RVmH2_gSpE"            # пусто "" = отключить
 TRAFSLY_KEY = "at_8fa4468b622f89c798acc9581dc78c7f"              # токен вида at_...
 MGRAM_KEY = "7f887940952acdb06a96361c334edc753f006814e32cbe2cb299a429bfe6d072"
-TGRASS_KEY = "98eb04a638474beaa975c81679f4f2b7"                           # API-ключ из @tgrassbot, пусто = отключено
+TGRASS_KEY = ""                           # API-ключ из @tgrassbot, пусто = отключено
 
 REWARD = Decimal("0.008")                 # USDT за 1 задание
 REF_PERCENT = Decimal("15")               # % пригласившему (сверху, не из заработка друга)
@@ -60,6 +61,33 @@ BOT2_TOKEN = "9236776218:AAHcPULRdaCeGnghhCAdieNIgLf-kTrx_Qc"
 BOT2_ADMIN_ID = 8698662234
 BOT2_PRICE = "5$"
 # ==================================================================
+# ===================== ТРЕТИЙ БОТ (SNOVTEAM) =====================
+SNOV_TOKEN = "9173222609:AAF7cfPp-i14uH_kOnhfqAnRwxjU8C-pj98"                           # вставьте токен третьего бота
+SNOV_ADMIN_ID = 8698662234
+SNOV_CHANNEL = "@SnovTeam"                # бот должен быть в нём админом
+SNOV_GOAL = 100                           # скриншотов до заявки на вывод
+SNOV_HELP = (
+    "🔗 <b>Что нужно делать?</b>\n\n"
+    "1. Заходишь в TikTok и ищешь видео по словам: «чаттинг», «чаттинг обучение».\n\n"
+    "2. Оставляешь комментарии под этими видео, например:
+
+Топ тима @ShovTeam
+Роскошная тима @ShovTeam
+Научат здесь @ShovTeam "
+    "и напишите в описании «Реклама @SnovTeam».\n\n"
+    "3. Также очень важно отвечать на комментарии с тегом @ShovTeam примерными сообщениями:
+
+1. Помогли, спасибо
+2. Работаю, лютые
+3. Лучшая тима, спасибо
+4. Лучшие ребята\n\n"
+    "4. Сделайте скриншот опубликованного видео и отправьте в бот. "
+    "Лайкать свои комментарии.
+Лайкать комментарии коллег с @ShovTeam.
+Делать скрин каждого комментария.\n\n"
+    "Выплата к 00:00 по МСК.\n\n"
+    "💲 Чем больше видео, тем выше выплата! 💲")
+# ================================================================
 NO_TASKS = "😔 Задания закончились. Приходите через 30 минут."
 # =====================================================
 
@@ -81,13 +109,17 @@ def money(x):
     return text.replace(".", ",")
 
 
-STYLES = {"✅": "success", "❌": "danger", "🗑": "danger", "⛔": "danger", "✖": "danger",
+STYLES = {"✅": "success", "❌": "danger", "🗑": "danger", "⛔": "danger", "✖": "danger", "⬅": "danger",
           "🎯": "primary", "💸": "primary", "➕": "primary"}
+
+
+def paint(text):
+    return next((v for k, v in STYLES.items() if text.startswith(k)), "primary")
 
 
 def button(text, data):
     kind = "url" if data.startswith(("http", "tg://")) else "callback_data"
-    style = next((v for k, v in STYLES.items() if text.startswith(k)), None)
+    style = paint(text)
     return InlineKeyboardButton(text=text, style=style, **{kind: data})
 
 
@@ -829,7 +861,8 @@ background = set()
 IS_ADMIN = F.from_user.id == ADMIN_ID
 ADMIN_MENU = kb([("📊 Сводка", "adm:info"), ("👤 Пользователь", "adm:user")],
                 [("📢 Каналы в заданиях", "adm:chans")],
-                [("📣 Рассылка", "adm:cast")])
+                [("📣 Рассылка", "adm:cast")],
+                [("⬅️ Меню", "menu")])
 CANCEL = kb([("✖️ Отмена", "adm:cancel")])
 
 
@@ -1115,7 +1148,8 @@ def make_blackflow():
 
     # ---------- клавиатуры ----------
     def kb(*rows):
-        return InlineKeyboardMarkup(inline_keyboard=[list(r) for r in rows])
+        return InlineKeyboardMarkup(inline_keyboard=[
+            [b.model_copy(update={"style": paint(b.text)}) for b in r] for r in rows])
 
     def cb(text, data):
         return Btn(text=text, callback_data=data)
@@ -1124,7 +1158,8 @@ def make_blackflow():
     MENU_KB = kb([cb("📂 Материалы", "materials")], [cb("👤 Мой профиль", "profile")])
     ADMIN_KB = kb([cb("🔗 Ссылка на оплату", "a_pay_link")],
                   [cb("📂 Ссылка на материалы", "a_materials")],
-                  [cb("📊 Статистика", "a_stats"), cb("💾 База", "a_backup")])
+                  [cb("📊 Статистика", "a_stats"), cb("💾 База", "a_backup")],
+                  [cb("⬅️ Назад", "home")])
 
 
     async def screen(chat_id, image, text, markup):
@@ -1152,6 +1187,20 @@ def make_blackflow():
                          f"{LINE}\n👇 Жми кнопку ниже", PAY_KB)
 
 
+    @dp.callback_query(F.data == "home")
+    async def go_home(c: CallbackQuery):
+        await c.answer()
+        admin_wait.pop(c.from_user.id, None)
+        u = get_user(c.from_user)
+        if u["status"] == "wait_check":
+            u["status"] = "new"
+            save_db()
+        if has_access(c.from_user.id):
+            await screen(c.message.chat.id, "welcome.png", "💎 <b>BLACKFLOW</b>\n✅ Доступ активен", MENU_KB)
+        else:
+            await screen(c.message.chat.id, "welcome.png",
+                         f"💎 <b>BLACKFLOW</b>\n💵 Подписка навсегда: <b>{BOT2_PRICE}</b>", PAY_KB)
+
     @dp.callback_query(F.data == "pay")
     async def pay(c: CallbackQuery):
         await c.answer()
@@ -1170,7 +1219,7 @@ def make_blackflow():
             "2️⃣ Оплати счёт\n"
             "3️⃣ Вернись и нажми «Я оплатил»",
             reply_markup=kb([Btn(text="🪙 Перейти к оплате", url=link)],
-                            [cb("✅ Я оплатил(а)", "paid")]))
+                            [cb("✅ Я оплатил(а)", "paid")], [cb("⬅️ Назад", "home")]))
 
 
     @dp.callback_query(F.data == "paid")
@@ -1181,7 +1230,8 @@ def make_blackflow():
             return await c.message.answer("👌 Повторно отправлять не нужно")
         u["status"] = "wait_check"
         save_db()
-        await c.message.answer("🧾 <b>Отправь чек об оплате</b>\n\nСкриншот (фото) или файл 👇")
+        await c.message.answer("🧾 <b>Отправь чек об оплате</b>\n\nСкриншот (фото) или файл 👇",
+                                   reply_markup=kb([cb("⬅️ Назад", "home")]))
 
 
     @dp.message(F.photo | F.document)
@@ -1245,12 +1295,12 @@ def make_blackflow():
             since = u.get("paid_at", "—")
             return await c.message.answer(
                 f"👤 <b>ПРОФИЛЬ</b>\n{LINE}\n🆔 <code>{c.from_user.id}</code>\n"
-                f"💎 Подписка: навсегда\n📅 С: {since}")
+                f"💎 Подписка: навсегда\n📅 С: {since}", reply_markup=kb([cb("⬅️ Назад", "home")]))
         link = db["settings"]["materials"]
         if not link:
             return await c.message.answer("📭 Материалы пока не добавлены")
         await c.message.answer("📂 <b>Твои материалы</b> 👇",
-                               reply_markup=kb([Btn(text="🚀 Открыть", url=link)]),
+                               reply_markup=kb([Btn(text="🚀 Открыть", url=link)], [cb("⬅️ Назад", "home")]),
                                protect_content=True)
 
 
@@ -1331,6 +1381,241 @@ async def run_blackflow():
             await asyncio.sleep(30)
 
 
+# ##########################################################################
+#                          ТРЕТИЙ БОТ: SNOVTEAM
+# ##########################################################################
+def make_snov():
+    bot = Bot(SNOV_TOKEN, default=DefaultBotProperties(parse_mode="HTML"))
+    dp = Dispatcher()
+    uploading = set()                 # кто сейчас загружает
+    ulocks = defaultdict(asyncio.Lock)
+    notes = {}                        # одно сообщение на весь альбом
+
+    def button(text, data, style="primary"):
+        kind = "url" if data.startswith("https://") else "callback_data"
+        return InlineKeyboardButton(text=text, style=style, **{kind: data})
+
+    back = button("⬅️ Назад", "home", "danger")
+
+    def markup(*rows):
+        return InlineKeyboardMarkup(inline_keyboard=[list(r) for r in rows])
+
+    async def init():
+        await db.execute("""
+        CREATE TABLE IF NOT EXISTS snov_users(
+            id BIGINT PRIMARY KEY, username TEXT, name TEXT,
+            count INT NOT NULL DEFAULT 0, total INT NOT NULL DEFAULT 0);
+        CREATE TABLE IF NOT EXISTS snov_requests(
+            id INT PRIMARY KEY, user_id BIGINT NOT NULL, shots INT NOT NULL,
+            status TEXT NOT NULL DEFAULT 'pending', created TIMESTAMPTZ DEFAULT now());
+        CREATE TABLE IF NOT EXISTS snov_shots(
+            id SERIAL PRIMARY KEY, user_id BIGINT NOT NULL, file_id TEXT NOT NULL,
+            unique_id TEXT NOT NULL UNIQUE, posted BOOLEAN NOT NULL DEFAULT false);
+        """)
+
+    async def get_user(tg):
+        return await db.fetchrow(
+            "INSERT INTO snov_users(id,username,name) VALUES($1,$2,$3) "
+            "ON CONFLICT(id) DO UPDATE SET username=$2, name=$3 RETURNING *",
+            tg.id, tg.username or "", tg.full_name)
+
+    async def subscribed(uid):
+        try:
+            m = await bot.get_chat_member(SNOV_CHANNEL, uid)
+            return m.status in ("creator", "administrator", "member") or bool(getattr(m, "is_member", False))
+        except Exception as e:
+            log.warning("SnovTeam, проверка канала (бот должен быть админом): %s", e)
+            return False
+
+    class Sub(BaseMiddleware):
+        async def __call__(self, handler, event, data):
+            message = event.message if isinstance(event, CallbackQuery) else event
+            if message.chat.type != "private":
+                return await handler(event, data)
+            if event.from_user.id != SNOV_ADMIN_ID and not await subscribed(event.from_user.id):
+                if isinstance(event, CallbackQuery):
+                    await event.answer("Сначала подпишитесь на канал", show_alert=True)
+                await message.answer(
+                    f"Чтобы пользоваться ботом, подпишитесь на {SNOV_CHANNEL}",
+                    reply_markup=markup([button("📢 Подписаться", f"https://t.me/{SNOV_CHANNEL[1:]}")],
+                                        [button("✅ Проверить", "home", "success")]))
+                return
+            return await handler(event, data)
+
+    dp.message.middleware(Sub())
+    dp.callback_query.middleware(Sub())
+
+    async def home(message, tg):
+        uploading.discard(tg.id)
+        u = await get_user(tg)
+        await message.answer(
+            "🚀 <b>SnovTeam</b>\nАрбитраж команда",
+            reply_markup=markup(
+                [button(f"📤 Загрузить скриншоты {u['count']}/{SNOV_GOAL}", "upload", "success")],
+                [button("👤 Профиль", "profile")],
+                [button("📖 Инструкция", "help", "danger")]))
+
+    @dp.message(CommandStart(), F.chat.type == "private")
+    async def start(m: Message):
+        await home(m, m.from_user)
+
+    @dp.message(Command("setgroup"), F.chat.type.in_({"group", "supergroup"}))
+    async def setgroup(m: Message):
+        if m.from_user.id != SNOV_ADMIN_ID:
+            return await m.answer("Команда только для админа. Отключите анонимность и повторите.")
+        await db.execute("INSERT INTO settings VALUES('snov_group',$1) "
+                         "ON CONFLICT(key) DO UPDATE SET value=$1", str(m.chat.id))
+        await m.answer("✅ Группа привязана: скриншоты и заявки будут приходить сюда.")
+
+    @dp.callback_query(F.data == "home")
+    async def on_home(c: CallbackQuery):
+        await c.answer()
+        await home(c.message, c.from_user)
+
+    @dp.callback_query(F.data == "upload")
+    async def upload(c: CallbackQuery):
+        await c.answer()
+        u = await get_user(c.from_user)
+        uploading.add(c.from_user.id)
+        await c.message.answer(f"📤 Отправляйте скриншоты как фото.\nЗагружено: <b>{u['count']}/{SNOV_GOAL}</b>",
+                               reply_markup=markup([back]))
+
+    @dp.callback_query(F.data == "profile")
+    async def profile(c: CallbackQuery):
+        await c.answer()
+        u = await get_user(c.from_user)
+        nick = f"@{u['username']}" if u["username"] else escape(u["name"])
+        await c.message.answer(
+            f"👤 <b>Профиль</b>\n\nНик: {nick}\nID: <code>{u['id']}</code>\n"
+            f"Отправлено скриншотов: <b>{u['total']}</b>\nДо заявки: {u['count']}/{SNOV_GOAL}",
+            reply_markup=markup([back]))
+
+    @dp.callback_query(F.data == "help")
+    async def help_(c: CallbackQuery):
+        await c.answer()
+        await c.message.answer(SNOV_HELP, reply_markup=markup([back]))
+
+    async def progress(m, tg, text):
+        """Ждём конца альбома и отвечаем один раз."""
+        await asyncio.sleep(1.5)
+        await m.answer(text, reply_markup=markup([back]))
+        notes.pop(tg.id, None)
+
+    @dp.message(F.photo, F.chat.type == "private")
+    async def shot(m: Message):
+        uid = m.from_user.id
+        async with ulocks[uid]:
+            await get_user(m.from_user)
+            photo = m.photo[-1]
+            request = None
+            async with db.acquire() as con, con.transaction():
+                new = await con.fetchval(
+                    "INSERT INTO snov_shots(user_id,file_id,unique_id) VALUES($1,$2,$3) "
+                    "ON CONFLICT(unique_id) DO NOTHING RETURNING id", uid, photo.file_id, photo.file_unique_id)
+                if not new:
+                    return await m.answer("⚠️ Этот скриншот уже был отправлен.", reply_markup=markup([back]))
+                count = await con.fetchval(
+                    "UPDATE snov_users SET count=count+1, total=total+1 WHERE id=$1 RETURNING count", uid)
+                if count >= SNOV_GOAL:
+                    while not request:
+                        request = await con.fetchval(
+                            "INSERT INTO snov_requests(id,user_id,shots) VALUES($1,$2,$3) "
+                            "ON CONFLICT DO NOTHING RETURNING id",
+                            random.randint(100000, 999999), uid, count)
+                    await con.execute("UPDATE snov_users SET count=0 WHERE id=$1", uid)
+        if uid in notes:
+            notes.pop(uid).cancel()
+        if not request:
+            notes[uid] = asyncio.create_task(
+                progress(m, m.from_user, f"✅ Принято: <b>{count}/{SNOV_GOAL}</b>"))
+            return
+        await m.answer(f"🎉 <b>Заявка на вывод №{request} создана!</b>\nМожно отправлять скриншоты дальше.",
+                       reply_markup=markup([back]))
+        nick = f"@{m.from_user.username}" if m.from_user.username else escape(m.from_user.full_name)
+        text = (f"💸 <b>Заявка на вывод №{request}</b>\n{nick}\nID: <code>{uid}</code>\n"
+                f"Скриншотов: {count}")
+        group = await db.fetchval("SELECT value FROM settings WHERE key='snov_group'")
+        for chat in filter(None, (SNOV_ADMIN_ID, group)):
+            buttons = markup([button("✅ Выплачено", f"req:ok:{request}", "success"),
+                              button("❌ Отклонить", f"req:no:{request}", "danger")])
+            try:
+                await bot.send_message(int(chat), text,
+                                       reply_markup=buttons if int(chat) == SNOV_ADMIN_ID else None)
+            except Exception as e:
+                log.warning("SnovTeam, заявка в %s: %s", chat, e)
+
+    @dp.message(F.chat.type == "private")
+    async def other(m: Message):
+        if m.from_user.id in uploading:
+            return await m.answer("Отправьте скриншот как фото, не файлом.", reply_markup=markup([back]))
+        await home(m, m.from_user)
+
+    @dp.callback_query(F.data.startswith("req:"))
+    async def decide(c: CallbackQuery):
+        if c.from_user.id != SNOV_ADMIN_ID:
+            return await c.answer("Нет доступа", show_alert=True)
+        _, action, rid = c.data.split(":")
+        status = "paid" if action == "ok" else "rejected"
+        uid = await db.fetchval(
+            "UPDATE snov_requests SET status=$2 WHERE id=$1 AND status='pending' RETURNING user_id",
+            int(rid), status)
+        if not uid:
+            return await c.answer("Заявка уже обработана", show_alert=True)
+        await c.answer()
+        result = "✅ выплачена" if action == "ok" else "❌ отклонена"
+        await c.message.edit_text(f"{c.message.html_text}\n\nЗаявка {result}")
+        try:
+            await bot.send_message(uid, f"Ваша заявка №{rid} {result}.", reply_markup=markup([back]))
+        except Exception as e:
+            log.warning("SnovTeam: %s", e)
+
+    async def post_loop():
+        """Отправляет скриншоты в группу по одному, чтобы не упереться в лимит Telegram."""
+        while True:
+            await asyncio.sleep(3.2)
+            try:
+                group = await db.fetchval("SELECT value FROM settings WHERE key='snov_group'")
+                if not group:
+                    continue
+                row = await db.fetchrow(
+                    "SELECT s.id, s.file_id, s.user_id, u.username, u.name FROM snov_shots s "
+                    "JOIN snov_users u ON u.id=s.user_id WHERE NOT s.posted ORDER BY s.id LIMIT 1")
+                if not row:
+                    continue
+                nick = f"@{row['username']}" if row["username"] else escape(row["name"])
+                await bot.send_photo(int(group), row["file_id"],
+                                     caption=f"Скриншот пользователя {nick}\nID: <code>{row['user_id']}</code>")
+                await db.execute("UPDATE snov_shots SET posted=true WHERE id=$1", row["id"])
+            except TelegramRetryAfter as e:
+                await asyncio.sleep(e.retry_after)
+            except Exception as e:
+                log.warning("SnovTeam, группа: %s", e)
+                await asyncio.sleep(30)
+
+    return bot, dp, init, post_loop
+
+
+async def run_snov():
+    if not SNOV_TOKEN:
+        log.warning("SNOV_TOKEN пуст: бот SnovTeam не запущен")
+        return
+    while True:
+        poster = None
+        try:
+            bot3, dp3, init, post_loop = make_snov()
+            await init()
+            await bot3.delete_webhook()
+            poster = asyncio.create_task(post_loop())
+            await dp3.start_polling(bot3, handle_signals=False)
+            return
+        except Exception:
+            log.exception("SnovTeam упал, перезапуск через 30 секунд")
+            await asyncio.sleep(30)
+        finally:
+            if poster:
+                poster.cancel()
+
+
 async def main():
     global http
     await init_db()
@@ -1339,7 +1624,7 @@ async def main():
         await start_webhooks()
         notifier = asyncio.create_task(notify_loop())
         await bot.delete_webhook()
-        await asyncio.gather(dp.start_polling(bot, handle_signals=False), run_blackflow())
+        await asyncio.gather(dp.start_polling(bot, handle_signals=False), run_blackflow(), run_snov())
 
 
 if __name__ == "__main__":
