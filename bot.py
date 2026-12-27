@@ -62,11 +62,10 @@ BOT2_ADMIN_ID = 8698662234
 BOT2_PRICE = "5$"
 # ==================================================================
 # ===================== ТРЕТИЙ БОТ (SNOVTEAM) =====================
-SNOV_TOKEN = "9173222609:AAF7cfPp-i14uH_kOnhfqAnRwxjU8C-pj98"                           # вставьте токен третьего бота
+SNOV_TOKEN = ""                           # вставьте токен третьего бота
 SNOV_ADMIN_ID = 8698662234
 SNOV_CHANNEL = "@SnovTeam"                # бот должен быть в нём админом
 SNOV_GOAL = 100                           # скриншотов до заявки на вывод
-
 SNOV_HELP = (
     "🔗 <b>Что нужно делать?</b>\n\n"
 
@@ -96,6 +95,40 @@ SNOV_HELP = (
     "💲 <b>Чем больше комментариев, тем выше выплата!</b> 💲"
 )
 # ================================================================
+# ===================== ЧЕТВЁРТЫЙ БОТ =====================
+BOT4_TOKEN = "9109381371:AAFbzhwqC2UagATXJAgcIAaHSLEJyrc84qg"                           # вставьте токен
+BOT4_ADMIN_ID = 8698662234
+BOT4_TITLE = "BLACKFLOW"
+BOT4_SUBTITLE = "BLACKFLOW"
+BOT4_CHANNEL = "@blackflowperexod"                         # "@канал" для обязательной подписки, "" = без неё
+BOT4_GOAL = 100                           # скриншотов до заявки
+# ваш текст инструкции между тройными кавычками
+BOT4_HELP = (
+    "Привет, на связи Winikson! ❗️\n\n"
+    "🔗 <b>Что нужно делать?</b>\n\n"
+    "1. Заходишь в TikTok и ищешь видео по хэштэгу: «чаттинг», «чаттинг обучение».\n\n"
+    "2. Оставляешь комментарии под этими видео, например:\n\n"
+    "Топ тима @blackflowperexod\n"
+    "Роскошная тима @blackflowperexod\n"
+    "Научат здесь @blackflowperexod\n\n"
+    "3. Также очень важно отвечать на комментарии с тегом @blackflowperexod примерными сообщениями:\n\n"
+    "1. Помогли, спасибо\n"
+    "2. Работаю, лютые\n"
+    "3. Лучшая тима, спасибо\n"
+    "4. Лучшие ребята\n\n"
+    "🔥 <b>ВАЖНЫЕ ПРАВИЛА:</b>\n\n"
+    "ПЕРЕД НАЧАЛОМ РАБОТЫ С ТИК ТОКОМ ОТПРАВЬТЕ + С ТЕКСТОМ ТТ ТИПА (ТТ +) В ЧАТ КОМАНДЫ ЗАЯВКА В ТИМУ\n\n"
+    "Минимум 60 комментариев.\n"
+    "Лайкать свои комментарии.\n"
+    "Не более 3-х комментариев на видео.\n"
+    "Лайкать комментарии коллег с @blackflowperexod.\n"
+    "Делать скрин каждого комментария.\n\n"
+    "Выплата к 00:00 по МСК.\n\n"
+    "💲 <b>Чем больше комментариев, тем выше выплата!</b> 💲\n\n"
+    "Скриншоты отправлять в бота\n"
+    "<b>тут/Отчетность/Выплаты</b>"
+)
+=========================================================
 NO_TASKS = "😔 Задания закончились. Приходите через 30 минут."
 # =====================================================
 
@@ -1392,8 +1425,9 @@ async def run_blackflow():
 # ##########################################################################
 #                          ТРЕТИЙ БОТ: SNOVTEAM
 # ##########################################################################
-def make_snov():
-    bot = Bot(SNOV_TOKEN, default=DefaultBotProperties(parse_mode="HTML"))
+def make_shots(cfg):
+    p = cfg.prefix
+    bot = Bot(cfg.token, default=DefaultBotProperties(parse_mode="HTML"))
     dp = Dispatcher()
     uploading = set()                 # кто сейчас загружает
     ulocks = defaultdict(asyncio.Lock)
@@ -1409,30 +1443,32 @@ def make_snov():
         return InlineKeyboardMarkup(inline_keyboard=[list(r) for r in rows])
 
     async def init():
-        await db.execute("""
-        CREATE TABLE IF NOT EXISTS snov_users(
+        await db.execute(f"""
+        CREATE TABLE IF NOT EXISTS {p}_users(
             id BIGINT PRIMARY KEY, username TEXT, name TEXT,
             count INT NOT NULL DEFAULT 0, total INT NOT NULL DEFAULT 0);
-        CREATE TABLE IF NOT EXISTS snov_requests(
+        CREATE TABLE IF NOT EXISTS {p}_requests(
             id INT PRIMARY KEY, user_id BIGINT NOT NULL, shots INT NOT NULL,
             status TEXT NOT NULL DEFAULT 'pending', created TIMESTAMPTZ DEFAULT now());
-        CREATE TABLE IF NOT EXISTS snov_shots(
+        CREATE TABLE IF NOT EXISTS {p}_shots(
             id SERIAL PRIMARY KEY, user_id BIGINT NOT NULL, file_id TEXT NOT NULL,
             unique_id TEXT NOT NULL UNIQUE, posted BOOLEAN NOT NULL DEFAULT false);
         """)
 
     async def get_user(tg):
         return await db.fetchrow(
-            "INSERT INTO snov_users(id,username,name) VALUES($1,$2,$3) "
+            f"INSERT INTO {p}_users(id,username,name) VALUES($1,$2,$3) "
             "ON CONFLICT(id) DO UPDATE SET username=$2, name=$3 RETURNING *",
             tg.id, tg.username or "", tg.full_name)
 
     async def subscribed(uid):
+        if not cfg.channel:
+            return True
         try:
-            m = await bot.get_chat_member(SNOV_CHANNEL, uid)
+            m = await bot.get_chat_member(cfg.channel, uid)
             return m.status in ("creator", "administrator", "member") or bool(getattr(m, "is_member", False))
         except Exception as e:
-            log.warning("SnovTeam, проверка канала (бот должен быть админом): %s", e)
+            log.warning(f"{cfg.title}, проверка канала (бот должен быть админом): %s", e)
             return False
 
     class Sub(BaseMiddleware):
@@ -1440,12 +1476,12 @@ def make_snov():
             message = event.message if isinstance(event, CallbackQuery) else event
             if message.chat.type != "private":
                 return await handler(event, data)
-            if event.from_user.id != SNOV_ADMIN_ID and not await subscribed(event.from_user.id):
+            if event.from_user.id != cfg.admin and not await subscribed(event.from_user.id):
                 if isinstance(event, CallbackQuery):
                     await event.answer("Сначала подпишитесь на канал", show_alert=True)
                 await message.answer(
-                    f"Чтобы пользоваться ботом, подпишитесь на {SNOV_CHANNEL}",
-                    reply_markup=markup([button("📢 Подписаться", f"https://t.me/{SNOV_CHANNEL[1:]}")],
+                    f"Чтобы пользоваться ботом, подпишитесь на {cfg.channel}",
+                    reply_markup=markup([button("📢 Подписаться", f"https://t.me/{cfg.channel[1:]}")],
                                         [button("✅ Проверить", "home", "success")]))
                 return
             return await handler(event, data)
@@ -1457,9 +1493,9 @@ def make_snov():
         uploading.discard(tg.id)
         u = await get_user(tg)
         await message.answer(
-            "🚀 <b>SnovTeam</b>\nАрбитраж команда",
+            f"🚀 <b>{cfg.title}</b>\n{cfg.subtitle}",
             reply_markup=markup(
-                [button(f"📤 Загрузить скриншоты {u['count']}/{SNOV_GOAL}", "upload", "success")],
+                [button(f"📤 Загрузить скриншоты {u['count']}/{cfg.goal}", "upload", "success")],
                 [button("👤 Профиль", "profile")],
                 [button("📖 Инструкция", "help", "danger")]))
 
@@ -1469,9 +1505,9 @@ def make_snov():
 
     @dp.message(Command("setgroup"), F.chat.type.in_({"group", "supergroup"}))
     async def setgroup(m: Message):
-        if m.from_user.id != SNOV_ADMIN_ID:
+        if m.from_user.id != cfg.admin:
             return await m.answer("Команда только для админа. Отключите анонимность и повторите.")
-        await db.execute("INSERT INTO settings VALUES('snov_group',$1) "
+        await db.execute(f"INSERT INTO settings VALUES('{p}_group',$1) "
                          "ON CONFLICT(key) DO UPDATE SET value=$1", str(m.chat.id))
         await m.answer("✅ Группа привязана: скриншоты и заявки будут приходить сюда.")
 
@@ -1485,7 +1521,7 @@ def make_snov():
         await c.answer()
         u = await get_user(c.from_user)
         uploading.add(c.from_user.id)
-        await c.message.answer(f"📤 Отправляйте скриншоты как фото.\nЗагружено: <b>{u['count']}/{SNOV_GOAL}</b>",
+        await c.message.answer(f"📤 Отправляйте скриншоты как фото.\nЗагружено: <b>{u['count']}/{cfg.goal}</b>",
                                reply_markup=markup([back]))
 
     @dp.callback_query(F.data == "profile")
@@ -1495,13 +1531,13 @@ def make_snov():
         nick = f"@{u['username']}" if u["username"] else escape(u["name"])
         await c.message.answer(
             f"👤 <b>Профиль</b>\n\nНик: {nick}\nID: <code>{u['id']}</code>\n"
-            f"Отправлено скриншотов: <b>{u['total']}</b>\nДо заявки: {u['count']}/{SNOV_GOAL}",
+            f"Отправлено скриншотов: <b>{u['total']}</b>\nДо заявки: {u['count']}/{cfg.goal}",
             reply_markup=markup([back]))
 
     @dp.callback_query(F.data == "help")
     async def help_(c: CallbackQuery):
         await c.answer()
-        await c.message.answer(SNOV_HELP, reply_markup=markup([back]))
+        await c.message.answer(cfg.help + HONEST_NOTE, reply_markup=markup([back]))
 
     async def progress(m, tg, text):
         """Ждём конца альбома и отвечаем один раз."""
@@ -1518,39 +1554,39 @@ def make_snov():
             request = None
             async with db.acquire() as con, con.transaction():
                 new = await con.fetchval(
-                    "INSERT INTO snov_shots(user_id,file_id,unique_id) VALUES($1,$2,$3) "
+                    f"INSERT INTO {p}_shots(user_id,file_id,unique_id) VALUES($1,$2,$3) "
                     "ON CONFLICT(unique_id) DO NOTHING RETURNING id", uid, photo.file_id, photo.file_unique_id)
                 if not new:
                     return await m.answer("⚠️ Этот скриншот уже был отправлен.", reply_markup=markup([back]))
                 count = await con.fetchval(
-                    "UPDATE snov_users SET count=count+1, total=total+1 WHERE id=$1 RETURNING count", uid)
-                if count >= SNOV_GOAL:
+                    f"UPDATE {p}_users SET count=count+1, total=total+1 WHERE id=$1 RETURNING count", uid)
+                if count >= cfg.goal:
                     while not request:
                         request = await con.fetchval(
-                            "INSERT INTO snov_requests(id,user_id,shots) VALUES($1,$2,$3) "
+                            f"INSERT INTO {p}_requests(id,user_id,shots) VALUES($1,$2,$3) "
                             "ON CONFLICT DO NOTHING RETURNING id",
                             random.randint(100000, 999999), uid, count)
-                    await con.execute("UPDATE snov_users SET count=0 WHERE id=$1", uid)
+                    await con.execute(f"UPDATE {p}_users SET count=0 WHERE id=$1", uid)
         if uid in notes:
             notes.pop(uid).cancel()
         if not request:
             notes[uid] = asyncio.create_task(
-                progress(m, m.from_user, f"✅ Принято: <b>{count}/{SNOV_GOAL}</b>"))
+                progress(m, m.from_user, f"✅ Принято: <b>{count}/{cfg.goal}</b>"))
             return
         await m.answer(f"🎉 <b>Заявка на вывод №{request} создана!</b>\nМожно отправлять скриншоты дальше.",
                        reply_markup=markup([back]))
         nick = f"@{m.from_user.username}" if m.from_user.username else escape(m.from_user.full_name)
         text = (f"💸 <b>Заявка на вывод №{request}</b>\n{nick}\nID: <code>{uid}</code>\n"
                 f"Скриншотов: {count}")
-        group = await db.fetchval("SELECT value FROM settings WHERE key='snov_group'")
-        for chat in filter(None, (SNOV_ADMIN_ID, group)):
+        group = await db.fetchval(f"SELECT value FROM settings WHERE key='{p}_group'")
+        for chat in filter(None, (cfg.admin, group)):
             buttons = markup([button("✅ Выплачено", f"req:ok:{request}", "success"),
                               button("❌ Отклонить", f"req:no:{request}", "danger")])
             try:
                 await bot.send_message(int(chat), text,
-                                       reply_markup=buttons if int(chat) == SNOV_ADMIN_ID else None)
+                                       reply_markup=buttons if int(chat) == cfg.admin else None)
             except Exception as e:
-                log.warning("SnovTeam, заявка в %s: %s", chat, e)
+                log.warning(f"{cfg.title}, заявка в %s: %s", chat, e)
 
     @dp.message(F.chat.type == "private")
     async def other(m: Message):
@@ -1560,12 +1596,12 @@ def make_snov():
 
     @dp.callback_query(F.data.startswith("req:"))
     async def decide(c: CallbackQuery):
-        if c.from_user.id != SNOV_ADMIN_ID:
+        if c.from_user.id != cfg.admin:
             return await c.answer("Нет доступа", show_alert=True)
         _, action, rid = c.data.split(":")
         status = "paid" if action == "ok" else "rejected"
         uid = await db.fetchval(
-            "UPDATE snov_requests SET status=$2 WHERE id=$1 AND status='pending' RETURNING user_id",
+            f"UPDATE {p}_requests SET status=$2 WHERE id=$1 AND status='pending' RETURNING user_id",
             int(rid), status)
         if not uid:
             return await c.answer("Заявка уже обработана", show_alert=True)
@@ -1575,53 +1611,59 @@ def make_snov():
         try:
             await bot.send_message(uid, f"Ваша заявка №{rid} {result}.", reply_markup=markup([back]))
         except Exception as e:
-            log.warning("SnovTeam: %s", e)
+            log.warning("%s: %s", cfg.title, e)
 
     async def post_loop():
         """Отправляет скриншоты в группу по одному, чтобы не упереться в лимит Telegram."""
         while True:
             await asyncio.sleep(3.2)
             try:
-                group = await db.fetchval("SELECT value FROM settings WHERE key='snov_group'")
+                group = await db.fetchval(f"SELECT value FROM settings WHERE key='{p}_group'")
                 if not group:
                     continue
                 row = await db.fetchrow(
-                    "SELECT s.id, s.file_id, s.user_id, u.username, u.name FROM snov_shots s "
-                    "JOIN snov_users u ON u.id=s.user_id WHERE NOT s.posted ORDER BY s.id LIMIT 1")
+                    f"SELECT s.id, s.file_id, s.user_id, u.username, u.name FROM {p}_shots s "
+                    f"JOIN {p}_users u ON u.id=s.user_id WHERE NOT s.posted ORDER BY s.id LIMIT 1")
                 if not row:
                     continue
                 nick = f"@{row['username']}" if row["username"] else escape(row["name"])
                 await bot.send_photo(int(group), row["file_id"],
                                      caption=f"Скриншот пользователя {nick}\nID: <code>{row['user_id']}</code>")
-                await db.execute("UPDATE snov_shots SET posted=true WHERE id=$1", row["id"])
+                await db.execute(f"UPDATE {p}_shots SET posted=true WHERE id=$1", row["id"])
             except TelegramRetryAfter as e:
                 await asyncio.sleep(e.retry_after)
             except Exception as e:
-                log.warning("SnovTeam, группа: %s", e)
+                log.warning(f"{cfg.title}, группа: %s", e)
                 await asyncio.sleep(30)
 
     return bot, dp, init, post_loop
 
 
-async def run_snov():
-    if not SNOV_TOKEN:
-        log.warning("SNOV_TOKEN пуст: бот SnovTeam не запущен")
+async def run_shots(cfg):
+    if not cfg.token:
+        log.warning("Бот %s не запущен: пустой токен", cfg.title)
         return
     while True:
         poster = None
         try:
-            bot3, dp3, init, post_loop = make_snov()
+            bot_, dp_, init, post_loop = make_shots(cfg)
             await init()
-            await bot3.delete_webhook()
+            await bot_.delete_webhook()
             poster = asyncio.create_task(post_loop())
-            await dp3.start_polling(bot3, handle_signals=False)
+            await dp_.start_polling(bot_, handle_signals=False)
             return
         except Exception:
-            log.exception("SnovTeam упал, перезапуск через 30 секунд")
+            log.exception("%s упал, перезапуск через 30 секунд", cfg.title)
             await asyncio.sleep(30)
         finally:
             if poster:
                 poster.cancel()
+
+
+SNOV = SimpleNamespace(prefix="snov", token=SNOV_TOKEN, admin=SNOV_ADMIN_ID, channel=SNOV_CHANNEL,
+                       goal=SNOV_GOAL, help=SNOV_HELP, title="SnovTeam", subtitle="Арбитраж команда")
+BOT4 = SimpleNamespace(prefix="bot4", token=BOT4_TOKEN, admin=BOT4_ADMIN_ID, channel=BOT4_CHANNEL,
+                       goal=BOT4_GOAL, help=BOT4_HELP, title=BOT4_TITLE, subtitle=BOT4_SUBTITLE)
 
 
 async def main():
@@ -1632,7 +1674,7 @@ async def main():
         await start_webhooks()
         notifier = asyncio.create_task(notify_loop())
         await bot.delete_webhook()
-        await asyncio.gather(dp.start_polling(bot, handle_signals=False), run_blackflow(), run_snov())
+        await asyncio.gather(dp.start_polling(bot, handle_signals=False), run_blackflow(), run_shots(SNOV), run_shots(BOT4))
 
 
 if __name__ == "__main__":
