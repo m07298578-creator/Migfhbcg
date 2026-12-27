@@ -2080,6 +2080,80 @@ def make_wallet():
             if amount is None:
                 raise Fail("Чек закончился или отключён")
             await move(c, uid, amount, "Активация чека")
+    ADMINS = {ADMIN, 71166131498}      # у кого есть админ-панель
+
+
+    def auth(request):
+        """Проверяет подпись Telegram, чтобы нельзя было выдать себя за другого."""
+        data = dict(parse_qsl(request.headers.get("X-Init-Data", "")))
+        sign = data.pop("hash", "")
+        check = "\n".join(f"{k}={v}" for k, v in sorted(data.items()))
+        key = hmac.new(b"WebAppData", TOKEN.encode(), hashlib.sha256).digest()
+        good = hmac.new(key, check.encode(), hashlib.sha256).hexdigest()
+        if not hmac.compare_digest(good, sign) or time.time() - int(data.get("auth_date", 0)) > 86400:
+            raise Fail("Откройте кошелёк заново из бота")
+        u = json.loads(data["user"])
+        return u["id"], u.get("first_name", "Пользователь")[:64]
+
+
+    async def api(request):
+        try:
+            uid, name = auth(request)
+            me = await user(uid, name)
+            action = request.match_info["action"]
+            if action == "verify":
+                await verify(request, me)
+            elif action != "state":
+                d = await request.json()
+                if action == "claim":
+                    await claim(uid, str(d.get("code", "")))
+                elif action == "transfer":
+                    await transfer(me, str(d.get("acc", "")).replace(" ", "").upper(), amount_of(d.get("amount")))
+                elif action == "withdraw":
+                    await withdraw(me, amount_of(d.get("amount")))
+                elif action in ("create", "off") and uid in ADMINS:
+                    if action == "off":
+                        await db.execute("UPDATE w_checks SET active=false WHERE code=$1", str(d.get("code")))
+                    else:
+                        count = str(d.get("count", ""))
+                        if not count.isdecimal() or not 0 < int(count) <= 10000:
+                            raise Fail("Активаций: от 1 до 10000")
+                        await db.execute("INSERT INTO w_checks(code,amount,total,remaining) VALUES($1,$2,$3,$3)",
+                                         secrets.token_urlsafe(12), amount_of(d.get("amount")), int(count))
+                else:
+                    raise Fail("Нет доступа")
+            return web.json_response(await state(uid, name))
+        except Fail as e:
+            return web.json_response({"error": str(e)}, status=400)
+        except Exception:
+            log.exception("api")
+            return web.json_response({"error": "Ошибка сервера, попробуйте ещё раз"}, status=500)
+
+
+    async def state(uid, name):
+        u = await user(uid, name)
+        tx = await db.fetch("SELECT amount,note,to_char(created,'DD.MM HH24:MI') AS at FROM w_tx "
+                            "WHERE user_id=$1 ORDER BY id DESC LIMIT 30", uid)
+        res = {"name": name, "acc": u["acc"], "balance": str(u["balance"]), "verify": u["verify"],
+               "min": str(MIN_OUT), "admin": uid in ADMINS,
+               "tx": [{"amount": str(t["amount"]), "note": t["note"], "at": t["at"]} for t in tx]}
+        if uid in ADMINS:
+            me = (await bot.me()).username
+            rows = await db.fetch("SELECT * FROM w_checks WHERE active AND remaining>0 ORDER BY created DESC LIMIT 30")
+            res["checks"] = [{"code": r["code"], "amount": str(r["amount"]), "left": r["remaining"],
+                              "total": r["total"], "link": f"https://t.me/{me}?start={r['code']}"} for r in rows]
+        return res
+
+
+    async def claim(uid, code):
+        async with db.acquire() as c, c.transaction():
+            if not await c.fetchval("INSERT INTO w_claims VALUES($1,$2) ON CONFLICT DO NOTHING RETURNING 1", code, uid):
+                raise Fail("Вы уже активировали этот чек")
+            amount = await c.fetchval("UPDATE w_checks SET remaining=remaining-1 WHERE code=$1 AND active "
+                                      "AND remaining>0 RETURNING amount", code)
+            if amount is None:
+                raise Fail("Чек закончился или отключён")
+            await move(c, uid, amount, "Активация чека · BlackFlow Limited Corporation")
 
 
     async def transfer(me, acc, amount):
@@ -2135,7 +2209,7 @@ def make_wallet():
         parts = m.text.split(maxsplit=1)
         code = parts[1] if len(parts) > 1 and re.fullmatch(r"[\w-]{10,40}", parts[1]) else ""
         await m.answer("<b>Crypto Blos</b>\n" + ("Вам отправили чек. Откройте кошелёк, чтобы получить."
-                       if code else "Кошелёк для выплат работникам компании.\nСотрудничество с CryptoBot."),
+                       if code else "Кошелёк для выплат работникам компании.\nВыплаты приходят чеками CryptoBot."),
                        reply_markup=M(inline_keyboard=[[B(text="Получить чек" if code else "Открыть кошелёк",
                            web_app=WebAppInfo(url=URL + (f"?check={code}" if code else "")), style="primary")]]))
 
