@@ -1539,7 +1539,7 @@ def make_shots(cfg):
         await c.answer()
 await c.message.answer(cfg.help, reply_markup=markup([back]))
 
-    async def progress(m, tg, text):
+async def progress(m, tg, text):
         """Ждём конца альбома и отвечаем один раз."""
         await asyncio.sleep(1.5)
         await m.answer(text, reply_markup=markup([back]))
