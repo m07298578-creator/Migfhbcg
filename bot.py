@@ -2188,22 +2188,22 @@ def make_wallet():
         return web.Response(text=PAGE, content_type="text/html")
 
 
-    PAGE = """<!doctype html><html lang="ru"><head><meta charset="utf-8">
-    <meta name="viewport" content="width=device-width,initial-scale=1,viewport-fit=cover">
+        PAGE = """<!doctype html><html lang="ru"><head><meta charset="utf-8">
+    <meta name="viewport" content="width=device-width,initial-scale=1,maximum-scale=1,user-scalable=no,viewport-fit=cover">
     <script src="https://telegram.org/js/telegram-web-app.js"></script>
     <link href="https://fonts.googleapis.com/css2?family=Onest:wght@400;600&family=Unbounded:wght@500;700&display=swap" rel="stylesheet">
     <style>
     *{box-sizing:border-box;margin:0}
+    html,body{touch-action:pan-x pan-y}
     body{background:#0c1130;color:#eef0ff;font:16px Onest,system-ui,sans-serif;padding:16px 16px calc(96px + env(safe-area-inset-bottom))}
     h1{font:700 17px Unbounded,sans-serif;margin-bottom:14px;display:flex;gap:10px;align-items:center}
     h2{font:500 15px Unbounded,sans-serif;margin:22px 0 10px}
     .card{position:relative;overflow:hidden;border-radius:24px;padding:22px;background:linear-gradient(135deg,#4b5cf0,#7a3fc4 60%,#b8467f);min-height:200px}
-    .card svg.wave{position:absolute;right:-50px;top:-40px;width:260px;opacity:.28}
-    .sum{font:700 38px Unbounded,sans-serif;margin:34px 0 28px;overflow-wrap:anywhere}
+    .card svg.wave{position:absolute;right:-50px;top:-40px;width:260px;opacity:.28;pointer-events:none}
+    .sum{position:relative;font:700 38px Unbounded,sans-serif;margin:34px 0 28px;overflow-wrap:anywhere;cursor:pointer;user-select:none}
     .acc{display:flex;justify-content:space-between;align-items:center;letter-spacing:.08em}
     button{font:600 15px Onest,sans-serif;border:0;border-radius:14px;padding:13px 16px;background:#e9c46a;color:#191634;width:100%;cursor:pointer}
     button:disabled{opacity:.5}
-    .acc button{width:auto;padding:7px 12px;background:#ffffff2e;color:#fff;letter-spacing:0}
     input{width:100%;font:inherit;color:inherit;background:#171e47;border:1px solid #333c78;border-radius:14px;padding:13px;margin-bottom:10px}
     .row{display:flex;justify-content:space-between;gap:12px;padding:13px 0;border-bottom:1px solid #252d61}
     .row small,p{color:#a3a9d6;font-size:13px;display:block}p{margin-bottom:12px;line-height:1.5}
@@ -2220,7 +2220,7 @@ def make_wallet():
     <section id="home" class="on">
     <div class="card"><svg class="wave" viewBox="0 0 200 200" fill="none" stroke="#fff"><circle cx="100" cy="100" r="30"/><circle cx="100" cy="100" r="50"/><circle cx="100" cy="100" r="70"/><circle cx="100" cy="100" r="90"/></svg>
     <div id="name"></div><div class="sum" id="bal">…</div>
-    <div class="acc"><span id="acc"></span><button id="copy">Копировать</button></div></div>
+    <div class="acc"><span id="acc"></span></div></div>
     <div id="claimBox" hidden style="margin-top:14px"><button id="claim">Получить чек</button></div>
     <h2>История</h2><div id="tx"></div>
     </section>
@@ -2241,8 +2241,9 @@ def make_wallet():
     <nav></nav>
     <script>
     const tg=Telegram.WebApp;tg.ready();tg.expand();tg.setHeaderColor('#0c1130');
+    document.addEventListener('gesturestart',e=>e.preventDefault());
     const $=id=>document.getElementById(id);
-    let code=new URLSearchParams(location.search).get('check'),S;
+    let code=new URLSearchParams(location.search).get('check'),S,hide=false;
     const tabs=[['home','Кошелёк','M3 7h16a2 2 0 012 2v9a2 2 0 01-2 2H5a2 2 0 01-2-2V6a2 2 0 012-2h12M16 13h2'],
     ['send','Перевод','M21 3L10 14M21 3l-7 18-4-7-7-4z'],
     ['out','Вывод','M12 15V3m-5 5l5-5 5 5M4 15v4a2 2 0 002 2h12a2 2 0 002-2v-4'],
@@ -2262,8 +2263,10 @@ def make_wallet():
      const a=document.createElement('div'),s=document.createElement('small'),b=document.createElement('div');
      a.textContent=title;s.textContent=sub;a.append(s);b.textContent=right;b.className=cls||'';r.append(a,b);box.append(r);return b}
     function copy(t){navigator.clipboard.writeText(t).then(()=>tg.showAlert('Скопировано'),()=>tg.showAlert(t))}
+    function showBal(){$('bal').textContent=hide?'******':Number(S.balance).toLocaleString('ru',{minimumFractionDigits:2})+' $'}
+    $('bal').onclick=()=>{if(!S)return;hide=!hide;showBal()};
     function draw(){
-     $('name').textContent=S.name;$('bal').textContent=Number(S.balance).toLocaleString('ru',{minimumFractionDigits:2})+' $';
+     $('name').textContent=S.name;showBal();
      $('acc').textContent=S.acc;$('t_adm').hidden=!S.admin;$('claimBox').hidden=!code;
      $('tx').textContent=S.tx.length?'':'Операций пока нет';
      S.tx.forEach(t=>row($('tx'),t.note,t.at,(t.amount>0?'+':'')+t.amount+' $',t.amount>0?'plus':''));
@@ -2273,7 +2276,6 @@ def make_wallet():
       [['Копировать ссылку',()=>copy(c.link)],['Отключить',()=>call('off',{code:c.code})]].forEach(([t,f])=>{
        const x=document.createElement('button');x.textContent=t;x.onclick=f;x.style.margin='3px 0';b.append(x)})})}
     function on(id,fn){$(id).onclick=async()=>{$(id).disabled=true;try{await fn()}finally{$(id).disabled=false}}}
-    on('copy',()=>copy(S.acc));
     on('claim',async()=>{if(await call('claim',{code})){code=null;draw();tg.showAlert('Чек получен')}});
     on('doSend',async()=>{if(await call('transfer',{acc:$('to').value,amount:$('sendSum').value})){$('sendSum').value='';tg.showAlert('Переведено')}});
     on('doOut',async()=>{if(await call('withdraw',{amount:$('outSum').value})){$('outSum').value='';tg.showAlert('Заявка отправлена')}});
@@ -2282,6 +2284,7 @@ def make_wallet():
     on('doCheck',async()=>{if(await call('create',{amount:$('cSum').value,count:$('cNum').value}))tg.showAlert('Чек создан, ссылка ниже')});
     call('state');
     </script></body></html>"""
+
 
     return SimpleNamespace(setup=setup, run=run)
 
