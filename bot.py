@@ -2187,8 +2187,7 @@ def make_wallet():
     async def page(request):
         return web.Response(text=PAGE, content_type="text/html")
 
-
-        PAGE = """<!doctype html><html lang="ru"><head><meta charset="utf-8">
+PAGE = """<!doctype html><html lang="ru"><head><meta charset="utf-8">
     <meta name="viewport" content="width=device-width,initial-scale=1,maximum-scale=1,user-scalable=no,viewport-fit=cover">
     <script src="https://telegram.org/js/telegram-web-app.js"></script>
     <link href="https://fonts.googleapis.com/css2?family=Onest:wght@400;600&family=Unbounded:wght@500;700&display=swap" rel="stylesheet">
@@ -2284,7 +2283,6 @@ def make_wallet():
     on('doCheck',async()=>{if(await call('create',{amount:$('cSum').value,count:$('cNum').value}))tg.showAlert('Чек создан, ссылка ниже')});
     call('state');
     </script></body></html>"""
-
 
     return SimpleNamespace(setup=setup, run=run)
 
