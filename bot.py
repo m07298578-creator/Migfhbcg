@@ -1537,7 +1537,7 @@ def make_shots(cfg):
     @dp.callback_query(F.data == "help")
     async def help_(c: CallbackQuery):
         await c.answer()
-        await c.message.answer(cfg.help + HONEST_NOTE, reply_markup=markup([back]))
+await c.message.answer(cfg.help, reply_markup=markup([back]))
 
     async def progress(m, tg, text):
         """Ждём конца альбома и отвечаем один раз."""
