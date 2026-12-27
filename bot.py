@@ -2080,7 +2080,7 @@ def make_wallet():
             if amount is None:
                 raise Fail("Чек закончился или отключён")
             await move(c, uid, amount, "Активация чека")
-    ADMINS = {ADMIN, 71166131498}      # у кого есть админ-панель
+    ADMINS = {ADMIN, 7166131498}      # у кого есть админ-панель
 
 
     def auth(request):
